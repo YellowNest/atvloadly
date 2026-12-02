@@ -69,6 +69,8 @@ type DeviceManager struct {
 	// files and merged into GetDevices, and survive Scan() (which only clears
 	// mDNS devices).
 	manualDevices sync.Map
+	// Serialize pairing-file reloads, removal and publication of resolved ports.
+	manualDevicesMu sync.Mutex
 	// manualPortMu/manualPortLocks serialize tunnel-port discovery per manual
 	// device so a concurrent install and refresh do not scan simultaneously.
 	manualPortMu    sync.Mutex
@@ -515,20 +517,15 @@ func (dm *DeviceManager) ReloadManualDevices() {
 // loadManualDevicesFromDir rebuilds manualDevices from the .json pairing files
 // in dir (split out so tests can point at a temp directory).
 func (dm *DeviceManager) loadManualDevicesFromDir(dir string) {
-	// Preserve a resolved tunnel port across reloads: ports are dynamic, but a
-	// freshly probed one stays valid for the cache TTL.
-	previous := sync.Map{}
-	dm.manualDevices.Range(func(k, v any) bool {
-		previous.Store(k, v)
-		return true
-	})
-	// Clear is safe with concurrent readers; replacing a used sync.Map is not.
-	dm.manualDevices.Clear()
+	dm.manualDevicesMu.Lock()
+	defer dm.manualDevicesMu.Unlock()
+
 	matches, err := filepath.Glob(filepath.Join(dir, "*.json"))
 	if err != nil {
 		log.Err(err).Msg("Failed to list pairing files")
 		return
 	}
+	seen := make(map[string]bool, len(matches))
 	for _, path := range matches {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -558,7 +555,7 @@ func (dm *DeviceManager) loadManualDevicesFromDir(dir string) {
 		if dev.Name == "" {
 			dev.Name = rd.RemotePairingIP
 		}
-		if old, ok := previous.Load(id); ok {
+		if old, ok := dm.manualDevices.Load(id); ok {
 			o := old.(model.Device)
 			if o.IP == dev.IP {
 				dev.Port = o.Port
@@ -566,7 +563,16 @@ func (dm *DeviceManager) loadManualDevicesFromDir(dir string) {
 			}
 		}
 		dm.manualDevices.Store(id, dev)
+		seen[id] = true
 	}
+	// Update existing entries in place before removing absent records. Readers
+	// never lose an unchanged device just because the pairing files are reloaded.
+	dm.manualDevices.Range(func(k, _ any) bool {
+		if !seen[k.(string)] {
+			dm.manualDevices.Delete(k)
+		}
+		return true
+	})
 }
 
 // manualPortTTL bounds how long a discovered manual-device tunnel port is
@@ -684,9 +690,7 @@ func (dm *DeviceManager) PrepareManualDevice(ctx context.Context, dev *model.Dev
 		if si, err := probeRememberedPort(ctx, dev.IP, remembered); err == nil && si != nil && si.Tunnel {
 			dev.Port = remembered
 			dev.PortResolvedAt = time.Now()
-			if dev.UDID != "" {
-				dm.manualDevices.Store(utils.Md5(dev.UDID), *dev)
-			}
+			dm.cacheManualPort(dev)
 			return nil
 		}
 	}
@@ -697,10 +701,27 @@ func (dm *DeviceManager) PrepareManualDevice(ctx context.Context, dev *model.Dev
 	}
 	dev.Port = port
 	dev.PortResolvedAt = time.Now()
-	if dev.UDID != "" {
-		dm.manualDevices.Store(utils.Md5(dev.UDID), *dev)
-	}
+	dm.cacheManualPort(dev)
 	return nil
+}
+
+// cacheManualPort updates only the current pairing record for this endpoint.
+// A late probe must not replace a newer address or resurrect a removed device.
+func (dm *DeviceManager) cacheManualPort(dev *model.Device) {
+	if dev.UDID == "" {
+		return
+	}
+	dm.manualDevicesMu.Lock()
+	defer dm.manualDevicesMu.Unlock()
+	id := utils.Md5(dev.UDID)
+	if value, ok := dm.manualDevices.Load(id); ok {
+		current := value.(model.Device)
+		if current.IP == dev.IP {
+			current.Port = dev.Port
+			current.PortResolvedAt = dev.PortResolvedAt
+			dm.manualDevices.Store(id, current)
+		}
+	}
 }
 
 // rememberedManualPort returns the last tunnel port seen for the device, from
@@ -766,7 +787,13 @@ func (dm *DeviceManager) WarmManualDevicePort(ip string) {
 // in-memory lists so it disappears immediately. A connected device comes back
 // only if it re-pairs or re-announces.
 func (dm *DeviceManager) ForgetDevice(id, udid string) error {
-	if err := deletePairingFiles(udid); err != nil {
+	dm.manualDevicesMu.Lock()
+	err := deletePairingFiles(udid)
+	if err == nil {
+		dm.manualDevices.Delete(id)
+	}
+	dm.manualDevicesMu.Unlock()
+	if err != nil {
 		return err
 	}
 	removeLockdownDevice(udid)
@@ -774,7 +801,6 @@ func (dm *DeviceManager) ForgetDevice(id, udid string) error {
 	dm.clearPairingThrottle(udid)
 	dm.devices.Delete(id)
 	dm.DeleteDeviceByUDID(udid)
-	dm.manualDevices.Delete(id)
 	return nil
 }
 

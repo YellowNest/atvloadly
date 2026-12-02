@@ -377,6 +377,7 @@ func TestPrepareManualDeviceConcurrentSingleProbe(t *testing.T) {
 		return 49152, nil, nil
 	})
 	dm := newDeviceManager()
+	dm.manualDevices.Store(utils.Md5("AAA"), model.Device{UDID: "AAA", IP: "100.65.100.37", Manual: true})
 
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -546,5 +547,88 @@ func TestRememberedPortRejectsOtherIP(t *testing.T) {
 	dev := model.Device{UDID: "AAA", IP: "192.168.1.20"}
 	if got := dm.rememberedManualPort(&dev); got != 0 {
 		t.Fatalf("remembered port from other address: %d", got)
+	}
+}
+
+func TestReloadDoesNotHideKnownDevice(t *testing.T) {
+	dm := newDeviceManager()
+	dir := t.TempDir()
+	writeJSON(t, dir, "AAA.json", `{"manual":true,"model":"AppleTV11,1","remotepairing_ip":"192.168.1.10","remotepairing_udid":"AAA"}`)
+	dm.loadManualDevicesFromDir(dir)
+	id := utils.Md5("AAA")
+
+	var missing atomic.Int64
+	done, started := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		close(started)
+		for i := 0; i < 200; i++ {
+			dm.loadManualDevicesFromDir(dir)
+		}
+	}()
+	<-started
+	for {
+		select {
+		case <-done:
+			if n := missing.Load(); n != 0 {
+				t.Fatalf("known device temporarily disappeared %d times", n)
+			}
+			return
+		default:
+			if _, ok := dm.manualDevices.Load(id); !ok {
+				missing.Add(1)
+			}
+			runtime.Gosched()
+		}
+	}
+}
+
+func TestLatePortProbeDoesNotReplaceNewPairing(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		remove bool
+	}{
+		{name: "address changed"},
+		{name: "device removed", remove: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dm := newDeviceManager()
+			dir := t.TempDir()
+			writeJSON(t, dir, "AAA.json", `{"manual":true,"model":"AppleTV11,1","remotepairing_ip":"192.168.1.10","remotepairing_udid":"AAA"}`)
+			dm.loadManualDevicesFromDir(dir)
+			id := utils.Md5("AAA")
+			value, _ := dm.manualDevices.Load(id)
+			old := value.(model.Device)
+
+			withTunnelProbe(t, func(context.Context, string, DiscoveryProgress) (uint16, *PairingServiceInfo, error) {
+				if tt.remove {
+					if err := os.Remove(filepath.Join(dir, "AAA.json")); err != nil {
+						return 0, nil, err
+					}
+				} else {
+					writeJSON(t, dir, "AAA.json", `{"manual":true,"model":"AppleTV11,1","remotepairing_ip":"192.168.1.20","remotepairing_udid":"AAA"}`)
+				}
+				// The pairing registry changes while the old network probe is in flight.
+				dm.loadManualDevicesFromDir(dir)
+				return 49152, &PairingServiceInfo{Port: 49152, Tunnel: true}, nil
+			})
+			if err := dm.PrepareManualDevice(context.Background(), &old); err != nil {
+				t.Fatal(err)
+			}
+
+			value, ok := dm.manualDevices.Load(id)
+			if tt.remove {
+				if ok {
+					t.Fatal("late probe resurrected a removed device")
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("new pairing missing")
+			}
+			if got := value.(model.Device); got.IP != "192.168.1.20" || got.Port != 0 {
+				t.Fatalf("late probe overwrote new pairing: %+v", got)
+			}
+		})
 	}
 }
