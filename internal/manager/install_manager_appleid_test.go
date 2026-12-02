@@ -13,8 +13,8 @@ import (
 )
 
 // fakeAppleIDEngine puts a plumesign on PATH that records the arguments of the
-// sign command it is given and reports a successful installation. Every other
-// AFC check records its arguments and can simulate a connection failure.
+// sign command it is given and reports a successful installation. The AFC
+// check records its arguments and can simulate a connection failure.
 func fakeAppleIDEngine(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -23,6 +23,7 @@ func fakeAppleIDEngine(t *testing.T) string {
 		"if [ \"$1\" = sign ] || [ \"$1\" = sign-rsd ]; then\n" +
 		"  printf '%s\\n' \"$@\" > " + record + "\n" +
 		"  echo 'Installation Succeeded'\n" +
+		"  echo 'Installation complete!'\n" +
 		"elif [ \"$1\" = check ]; then\n" +
 		"  printf '%s\\n' \"$@\" > " + record + ".afc\n" +
 		"  if [ \"$ATVLOADLY_TEST_AFC_FAIL\" = 1 ]; then\n" +
