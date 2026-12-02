@@ -1,0 +1,24 @@
+name: Reliable auto refresh research
+on:
+  push:
+    branches:
+      - research/reliable-auto-refresh
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+      - name: Check formatting of research changes
+        run: |
+          test -z "$(gofmt -l internal/task/task.go internal/task/task_test.go)"
+      - name: Run task and manager regression tests
+        run: go test -count=1 -timeout=5m ./internal/task ./internal/manager
+      - name: Run refresh queue regression tests with race detector
+        run: go test -race -count=10 -timeout=5m ./internal/task -run 'Test(StartInstallApps|InvalidAccountsAreScopedToQueuedBatch)'
