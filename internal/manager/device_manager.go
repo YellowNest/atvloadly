@@ -74,7 +74,7 @@ type DeviceManager struct {
 	// manualPortMu/manualPortLocks serialize tunnel-port discovery per manual
 	// device so a concurrent install and refresh do not scan simultaneously.
 	manualPortMu    sync.Mutex
-	manualPortLocks map[string]*sync.Mutex
+	manualPortLocks map[string]*manualPortGate
 	// probeMu guards probeStates: per-UDID liveness tracking for mDNS devices
 	// that also have a manual (pairing-file) record. A device that fails
 	// repeated TCP probes is marked stale and hidden from GetDevices so its
@@ -109,7 +109,7 @@ func newDeviceManager() *DeviceManager {
 		pairingCheckedAt:      make(map[string]time.Time),
 		pairingCancel:         make(map[string]*pairingCheck),
 		remotePairingServices: make(map[string]string),
-		manualPortLocks:       make(map[string]*sync.Mutex),
+		manualPortLocks:       make(map[string]*manualPortGate),
 		probeStates:           make(map[string]*deviceProbeState),
 	}
 }
@@ -639,16 +639,49 @@ func probeRememberedPort(ctx context.Context, ip string, port uint16) (*PairingS
 	return nil, lastErr
 }
 
-// manualPortLock returns the per-device mutex used to serialize port discovery.
-func (dm *DeviceManager) manualPortLock(key string) *sync.Mutex {
+// manualPortGate serializes discovery for one device and counts active callers.
+// A gate is removed when its last owner or waiter exits.
+type manualPortGate struct {
+	occupied chan struct{}
+	users    int
+}
+
+func (dm *DeviceManager) acquireManualPort(ctx context.Context, key string) (func(), error) {
 	dm.manualPortMu.Lock()
-	defer dm.manualPortMu.Unlock()
-	l, ok := dm.manualPortLocks[key]
-	if !ok {
-		l = &sync.Mutex{}
-		dm.manualPortLocks[key] = l
+	if dm.manualPortLocks == nil {
+		dm.manualPortLocks = make(map[string]*manualPortGate)
 	}
-	return l
+	gate := dm.manualPortLocks[key]
+	if gate == nil {
+		gate = &manualPortGate{occupied: make(chan struct{}, 1)}
+		dm.manualPortLocks[key] = gate
+	}
+	gate.users++
+	dm.manualPortMu.Unlock()
+
+	drop := func() {
+		dm.manualPortMu.Lock()
+		defer dm.manualPortMu.Unlock()
+		gate.users--
+		if gate.users == 0 {
+			delete(dm.manualPortLocks, key)
+		}
+	}
+	select {
+	case gate.occupied <- struct{}{}:
+		release := func() {
+			<-gate.occupied
+			drop()
+		}
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
+	case <-ctx.Done():
+		drop()
+		return nil, ctx.Err()
+	}
 }
 
 // PrepareManualDevice ensures a manual device has a usable _remotepairing
@@ -671,12 +704,11 @@ func (dm *DeviceManager) PrepareManualDevice(ctx context.Context, dev *model.Dev
 	if key == "" {
 		key = dev.IP
 	}
-	lock := dm.manualPortLock(key)
-	lock.Lock()
-	defer lock.Unlock()
-	if err := ctx.Err(); err != nil {
+	release, err := dm.acquireManualPort(ctx, key)
+	if err != nil {
 		return err
 	}
+	defer release()
 
 	// Another caller may have resolved the port while we waited; the cache is
 	// shared, so check it even when this caller's copy is still empty.

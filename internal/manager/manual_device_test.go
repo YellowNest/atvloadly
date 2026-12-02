@@ -671,3 +671,73 @@ func TestCancelledRememberedPortRejectsSuccess(t *testing.T) {
 		t.Fatalf("cancelled handshake accepted: info=%+v err=%v", si, err)
 	}
 }
+
+func TestWaitingDiscoveryHonorsDeadline(t *testing.T) {
+	dm := newDeviceManager()
+	first := model.Device{Manual: true, UDID: "TV", IP: "192.0.2.10"}
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	withTunnelProbe(t, func(context.Context, string, DiscoveryProgress) (uint16, *PairingServiceInfo, error) {
+		close(entered)
+		<-release
+		return 49152, nil, nil
+	})
+	go func() { done <- dm.PrepareManualDevice(context.Background(), &first) }()
+	<-entered
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	second := model.Device{Manual: true, UDID: "TV", IP: "192.0.2.10"}
+	result := make(chan error, 1)
+	go func() { result <- dm.PrepareManualDevice(ctx, &second) }()
+	select {
+	case err := <-result:
+		close(release)
+		if firstErr := <-done; firstErr != nil {
+			t.Fatal(firstErr)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unexpected result %v", err)
+		}
+	case <-time.After(time.Second):
+		close(release)
+		<-done
+		<-result
+		t.Fatal("cancelled waiter remained blocked behind active discovery")
+	}
+}
+
+func TestGateStressCleanupAndIndependence(t *testing.T) {
+	dm := newDeviceManager()
+	release, err := dm.acquireManualPort(context.Background(), "held")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				r, err := dm.acquireManualPort(ctx, "held")
+				if r != nil || !errors.Is(err, context.Canceled) {
+					t.Errorf("cancelled acquire: %v", err)
+					if r != nil {
+						r()
+					}
+				}
+				r, err = dm.acquireManualPort(context.Background(), "independent")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				r()
+			}
+		}()
+	}
+	wg.Wait()
+	release()
+	if len(dm.manualPortLocks) != 0 {
+		t.Fatalf("leaked %d gates", len(dm.manualPortLocks))
+	}
+}
