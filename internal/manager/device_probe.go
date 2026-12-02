@@ -66,14 +66,7 @@ func (dm *DeviceManager) markDeviceAnnounced(dev model.Device) {
 	}
 	dm.probeMu.Lock()
 	defer dm.probeMu.Unlock()
-	st, ok := dm.probeStates[key]
-	if !ok {
-		st = &deviceProbeState{}
-		dm.probeStates[key] = st
-	}
-	st.lastProbe = time.Now()
-	st.failures = 0
-	st.stale = false
+	dm.probeStates[key] = &deviceProbeState{lastProbe: time.Now()}
 }
 
 // clearProbeState drops liveness state for a removed device.
@@ -161,6 +154,9 @@ func (dm *DeviceManager) probeOnce(ctx context.Context) {
 // probeDevice probes one device unless it was checked too recently, then
 // updates its failure count and stale flag.
 func (dm *DeviceManager) probeDevice(ctx context.Context, key string, dev model.Device) {
+	if ctx.Err() != nil {
+		return
+	}
 	dm.probeMu.Lock()
 	st, ok := dm.probeStates[key]
 	if !ok {
@@ -171,13 +167,21 @@ func (dm *DeviceManager) probeDevice(ctx context.Context, key string, dev model.
 		dm.probeMu.Unlock()
 		return
 	}
-	st.lastProbe = time.Now()
+	// Give this attempt its own state so a newer announcement or probe
+	// can supersede it without accepting an obsolete result.
+	next := *st
+	next.lastProbe = time.Now()
+	st = &next
+	dm.probeStates[key] = st
 	dm.probeMu.Unlock()
 
 	okDial := probeDialFunc(ctx, dev.IP, dev.Port, probeDialTimeout)
 
 	dm.probeMu.Lock()
 	defer dm.probeMu.Unlock()
+	if ctx.Err() != nil || dm.probeStates[key] != st {
+		return
+	}
 	if okDial {
 		st.failures = 0
 		st.stale = false

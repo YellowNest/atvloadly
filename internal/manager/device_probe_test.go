@@ -134,3 +134,61 @@ func TestMarkDeviceAnnouncedResetsFailures(t *testing.T) {
 		t.Fatalf("announcement must reset failures/stale, got %+v", st)
 	}
 }
+
+func TestProbeIgnoresSupersededResult(t *testing.T) {
+	dm := newDeviceManager()
+	dev := remoteDevice("AAA", "192.0.2.10", 49152)
+	key := probeKey(dev)
+	dm.probeStates[key] = &deviceProbeState{failures: probeFailThreshold - 1}
+
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	withProbeDial(t, func(context.Context, string, uint16, time.Duration) bool {
+		close(started)
+		<-release
+		return false
+	})
+	go func() {
+		defer close(done)
+		dm.probeDevice(context.Background(), key, dev)
+	}()
+	<-started
+	dm.markDeviceAnnounced(remoteDevice("AAA", "192.0.2.20", 50000))
+	close(release)
+	<-done
+
+	if st := dm.probeStates[key]; st.failures != 0 || st.stale {
+		t.Fatalf("fresh announcement overwritten by old probe: %+v", st)
+	}
+}
+
+func TestCancelledProbeDoesNotMarkStale(t *testing.T) {
+	dm := newDeviceManager()
+	dev := remoteDevice("AAA", "192.0.2.10", 49152)
+	key := probeKey(dev)
+	dm.probeStates[key] = &deviceProbeState{failures: probeFailThreshold - 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	withProbeDial(t, func(context.Context, string, uint16, time.Duration) bool {
+		cancel()
+		return false
+	})
+	dm.probeDevice(ctx, key, dev)
+
+	if st := dm.probeStates[key]; st.failures != probeFailThreshold-1 || st.stale {
+		t.Fatalf("cancellation counted as failure: %+v", st)
+	}
+}
+
+func TestAlreadyCancelledProbeDoesNotDial(t *testing.T) {
+	dm := newDeviceManager()
+	dev := remoteDevice("AAA", "192.0.2.10", 49152)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	withProbeDial(t, func(context.Context, string, uint16, time.Duration) bool {
+		t.Fatal("cancelled probe attempted a connection")
+		return false
+	})
+	dm.probeDevice(ctx, probeKey(dev), dev)
+}
