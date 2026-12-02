@@ -322,42 +322,86 @@ func (t *InstallManager) GetMobileProvisionPath() string {
 	return path.Join(os.TempDir(), fmt.Sprintf("embedded.mobileprovision.%d", time.Now().UnixNano()))
 }
 
-// reservedUploadTempFiles holds the canonical paths of upload temp files
-// owned by a queued or running installation. Stale-file sweeps keep them
-// until they are released.
-var reservedUploadTempFiles sync.Map
+// uploadReservationsMu serializes reservation changes with stale-file removal.
+var uploadReservationsMu sync.Mutex
+var reservedUploadTempFiles = make(map[string]int)
 
-// ReserveUploadTempFiles marks upload temp files as owned by a queued or
-// running installation so that stale-file sweeps keep them. Remote URLs
-// and unresolvable paths are ignored.
+// ReserveUploadTempFiles acquires one reservation per supplied local path.
 func ReserveUploadTempFiles(paths ...string) {
+	uploadReservationsMu.Lock()
+	defer uploadReservationsMu.Unlock()
 	for _, p := range paths {
 		if canonical := canonicalTempPath(p); canonical != "" {
-			reservedUploadTempFiles.Store(canonical, struct{}{})
+			reservedUploadTempFiles[canonical]++
 		}
 	}
 }
 
-// ReleaseUploadTempFiles drops the ownership marks of ReserveUploadTempFiles,
-// letting stale-file sweeps remove the files again.
+// ReleaseUploadTempFiles releases one reservation per supplied local path.
 func ReleaseUploadTempFiles(paths ...string) {
+	uploadReservationsMu.Lock()
+	defer uploadReservationsMu.Unlock()
 	for _, p := range paths {
-		if canonical := canonicalTempPath(p); canonical != "" {
-			reservedUploadTempFiles.Delete(canonical)
+		canonical := canonicalTempPath(p)
+		if reservedUploadTempFiles[canonical] > 1 {
+			reservedUploadTempFiles[canonical]--
+		} else {
+			delete(reservedUploadTempFiles, canonical)
 		}
 	}
 }
 
-// UploadTempFileReserved reports whether the upload temp file at path is
-// owned by a queued or running installation and must be kept by stale-file
-// sweeps.
+// UploadTempFileReserved reports whether any reservation remains.
 func UploadTempFileReserved(path string) bool {
-	canonical := canonicalTempPath(path)
-	if canonical == "" {
-		return false
+	uploadReservationsMu.Lock()
+	defer uploadReservationsMu.Unlock()
+	return reservedUploadTempFiles[canonicalTempPath(path)] > 0
+}
+
+// RemoveStaleUploadTempFile rechecks ownership, file type and age while
+// holding the reservation lock. The caller supplies an upload-directory entry.
+func RemoveStaleUploadTempFile(path string, cutoff time.Time) (bool, error) {
+	uploadReservationsMu.Lock()
+	defer uploadReservationsMu.Unlock()
+	target := canonicalTempPath(path)
+	dir, err := uploadTempDir()
+	if err != nil {
+		return false, err
 	}
-	_, reserved := reservedUploadTempFiles.Load(canonical)
-	return reserved
+	if target == "" || filepath.Dir(target) != dir || reservedUploadTempFiles[target] > 0 {
+		return false, nil
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
+		return false, nil
+	}
+	if err := os.Remove(path); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// CleanUnreservedUploadTempFiles cleans rejected requests without removing
+// files still reserved by another queued or running installation.
+func CleanUnreservedUploadTempFiles(paths ...string) {
+	uploadReservationsMu.Lock()
+	defer uploadReservationsMu.Unlock()
+	for _, p := range paths {
+		if reservedUploadTempFiles[canonicalTempPath(p)] == 0 {
+			if err := removeUploadTempFile(p); err != nil {
+				log.Warnf("failed to clean upload temp file %s: %v", p, err)
+			}
+		}
+	}
 }
 
 // canonicalTempPath resolves p to an absolute path with symlinks resolved,

@@ -280,21 +280,21 @@ func (t *Task) startInstallApps(apps []model.InstalledApp, notify bool, reinstal
 
 func (t *Task) startInstallAppInternal(v model.InstalledApp, notify bool, batchID string, reinstall bool, invalidAccounts map[string]bool) bool {
 	key := installKey(v)
+	// Reserve before publishing either the deduplication key or queue item.
+	manager.ReserveUploadTempFiles(v.IpaPath, v.Icon, v.CustomIconPath)
 	if _, loaded := t.InstallingApps.LoadOrStore(key, v); loaded {
+		manager.ReleaseUploadTempFiles(v.IpaPath, v.Icon, v.CustomIconPath)
 		return false
 	}
 	select {
 	case t.InstallAppQueue <- TaskItem{App: v, Notify: notify, BatchID: batchID, Key: key, Reinstall: reinstall, invalidAccounts: invalidAccounts}:
-		// The queued upload waits in the upload temp directory until its
-		// turn; mark it so the stale-file sweep keeps it until the task
-		// is done.
-		manager.ReserveUploadTempFiles(v.IpaPath, v.Icon, v.CustomIconPath)
 		return true
 	default:
 		t.InstallingApps.Delete(key)
 		// The task is dropped before any install runs: clean a local
 		// upload now, since no later stage will see it.
-		manager.CleanUploadTempFiles(v.IpaPath, v.Icon, v.CustomIconPath)
+		manager.ReleaseUploadTempFiles(v.IpaPath, v.Icon, v.CustomIconPath)
+		manager.CleanUnreservedUploadTempFiles(v.IpaPath, v.Icon, v.CustomIconPath)
 		log.Warnf("The install queue is full, skip task: %s", v.IpaName)
 		return false
 	}

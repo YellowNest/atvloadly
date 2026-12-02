@@ -640,12 +640,12 @@ func route(fi *fiber.App) {
 		devices, err := manager.GetDevices()
 		if err != nil {
 			// The uploaded files never reach a task: clean them here.
-			manager.CleanUploadTempFiles(ipaPath, customIconPath)
+			manager.CleanUnreservedUploadTempFiles(ipaPath, customIconPath)
 			return c.Status(http.StatusOK).JSON(apiError(err.Error()))
 		}
 		selectedDevice, err := service.SelectInstallDevice(devices, deviceID, deviceType)
 		if err != nil {
-			manager.CleanUploadTempFiles(ipaPath, customIconPath)
+			manager.CleanUnreservedUploadTempFiles(ipaPath, customIconPath)
 			return c.Status(http.StatusOK).JSON(apiError(err.Error()))
 		}
 
@@ -669,7 +669,7 @@ func route(fi *fiber.App) {
 		if task.StartInstallApps([]model.InstalledApp{appModel}, true) == 0 {
 			// Nothing was queued (duplicate or full queue): the uploaded
 			// files have no task to clean them.
-			manager.CleanUploadTempFiles(ipaPath, customIconPath)
+			manager.CleanUnreservedUploadTempFiles(ipaPath, customIconPath)
 			return c.Status(http.StatusOK).JSON(apiError("install task was not queued, please retry"))
 		}
 

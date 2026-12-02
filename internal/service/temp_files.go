@@ -54,15 +54,13 @@ func RemoveStaleTempFiles() (int, error) {
 		if !info.ModTime().Before(cutoff) {
 			continue
 		}
-		// A queued or running installation still owns the file, even when
-		// it had to wait longer than the abandoned-file age.
-		if manager.UploadTempFileReserved(path) {
+		// Recheck ownership and age atomically with removal.
+		didRemove, err := manager.RemoveStaleUploadTempFile(path, cutoff)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to remove the stale staged file %s: %w", path, err))
 			continue
 		}
-		if err := os.Remove(path); err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("failed to remove the stale staged file %s: %w", path, err))
-			}
+		if !didRemove {
 			continue
 		}
 		log.Infof("Removed the stale staged file %s", path)

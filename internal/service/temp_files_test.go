@@ -3,6 +3,7 @@ package service
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -95,5 +96,57 @@ func TestRemoveStaleTempFilesKeepsReservedFiles(t *testing.T) {
 	}
 	if _, err := os.Lstat(queued); !os.IsNotExist(err) {
 		t.Fatalf("released file was kept: %v", err)
+	}
+}
+
+func TestRemoveStaleTempFilesSharedReservation(t *testing.T) {
+	dataDir := setTestDataDir(t)
+	path := writeTestFile(t, filepath.Join(dataDir, "tmp", "shared.ipa"))
+	setModTime(t, path, 48*time.Hour)
+
+	manager.ReserveUploadTempFiles(path)
+	manager.ReserveUploadTempFiles(path)
+	manager.ReleaseUploadTempFiles(path)
+	defer manager.ReleaseUploadTempFiles(path)
+
+	if removed, err := RemoveStaleTempFiles(); err != nil || removed != 0 {
+		t.Fatalf("shared upload sweep = %d, %v; want 0, nil", removed, err)
+	}
+	manager.CleanUnreservedUploadTempFiles(path)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("rejected request removed a shared upload: %v", err)
+	}
+	manager.ReleaseUploadTempFiles(path)
+	if removed, err := RemoveStaleTempFiles(); err != nil || removed != 1 {
+		t.Fatalf("released upload sweep = %d, %v; want 1, nil", removed, err)
+	}
+}
+
+func TestRemoveStaleTempFilesConcurrentReservations(t *testing.T) {
+	dataDir := setTestDataDir(t)
+	path := writeTestFile(t, filepath.Join(dataDir, "tmp", "concurrent.ipa"))
+	setModTime(t, path, 48*time.Hour)
+	manager.ReserveUploadTempFiles(path)
+	defer manager.ReleaseUploadTempFiles(path)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				manager.ReserveUploadTempFiles(path)
+				manager.ReleaseUploadTempFiles(path)
+				manager.CleanUnreservedUploadTempFiles(path)
+				if removed, err := RemoveStaleTempFiles(); err != nil || removed != 0 {
+					t.Errorf("active upload sweep = %d, %v; want 0, nil", removed, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("active upload was removed: %v", err)
 	}
 }
