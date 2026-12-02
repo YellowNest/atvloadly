@@ -30,7 +30,6 @@ type Task struct {
 	chExitQueue     chan bool
 	queueStartOnce  sync.Once
 	queueStopOnce   sync.Once
-	InvalidAccounts map[string]bool
 	// RefreshingDevices prevents concurrent refresh operations for the same device UDID
 	RefreshingDevices sync.Map
 	// ExternalSkipLogged records the external certificate apps whose skipped
@@ -51,6 +50,8 @@ type TaskItem struct {
 	// Reinstall runs the full install flow for an existing app instead of
 	// the refresh flow: the stored IPA is signed and installed from scratch.
 	Reinstall bool
+	// Shared only by items in this batch; the install worker owns all access.
+	invalidAccounts map[string]bool
 }
 
 // installOperationKey identifies one queued installation. Installed apps have
@@ -238,8 +239,6 @@ func (t *Task) StartInstallApps(apps []model.InstalledApp, notify bool) int {
 }
 
 func (t *Task) startInstallApps(apps []model.InstalledApp, notify bool, reinstall bool) int {
-	t.resetInvalidAccounts()
-
 	if len(apps) == 0 {
 		return 0
 	}
@@ -251,8 +250,9 @@ func (t *Task) startInstallApps(apps []model.InstalledApp, notify bool, reinstal
 	defer t.batchMu.Unlock()
 
 	queued := 0
+	invalidAccounts := make(map[string]bool)
 	for _, v := range apps {
-		if t.startInstallAppInternal(v, notify, batchID, reinstall) {
+		if t.startInstallAppInternal(v, notify, batchID, reinstall, invalidAccounts) {
 			queued++
 		}
 	}
@@ -278,13 +278,13 @@ func (t *Task) startInstallApps(apps []model.InstalledApp, notify bool, reinstal
 	return queued
 }
 
-func (t *Task) startInstallAppInternal(v model.InstalledApp, notify bool, batchID string, reinstall bool) bool {
+func (t *Task) startInstallAppInternal(v model.InstalledApp, notify bool, batchID string, reinstall bool, invalidAccounts map[string]bool) bool {
 	key := installKey(v)
 	if _, loaded := t.InstallingApps.LoadOrStore(key, v); loaded {
 		return false
 	}
 	select {
-	case t.InstallAppQueue <- TaskItem{App: v, Notify: notify, BatchID: batchID, Key: key, Reinstall: reinstall}:
+	case t.InstallAppQueue <- TaskItem{App: v, Notify: notify, BatchID: batchID, Key: key, Reinstall: reinstall, invalidAccounts: invalidAccounts}:
 		// The queued upload waits in the upload temp directory until its
 		// turn; mark it so the stale-file sweep keeps it until the task
 		// is done.
@@ -395,7 +395,7 @@ func (t *Task) tryInstallApp(item TaskItem) {
 		manager.ReleaseUploadTempFiles(item.App.IpaPath, item.App.Icon, item.App.CustomIconPath, origIpaPath, origIcon, origCustomIcon)
 		installMgr.Close()
 	}()
-	result, err := t.runInternal(v, refresh, installMgr)
+	result, err := t.runInternal(v, refresh, installMgr, item.invalidAccounts)
 
 	success := err == nil
 	if success {
@@ -584,7 +584,7 @@ type installResult struct {
 	SignedBundleIdentifier string
 }
 
-func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manager.InstallManager) (*installResult, error) {
+func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manager.InstallManager, invalidAccounts map[string]bool) (*installResult, error) {
 	if v.IsExternalSigning() {
 		return t.runExternal(v, installMgr)
 	}
@@ -593,7 +593,7 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 		return nil, fmt.Errorf("%s", "account or UDID is empty")
 	}
 
-	if _, ok := t.InvalidAccounts[v.Account]; ok {
+	if _, ok := invalidAccounts[v.Account]; ok {
 		log.Warnf("The install account (%s) is invalid, skip install app: %s.", v.MaskAccount(), v.IpaName)
 		installMgr.WriteLog(fmt.Sprintf("The install account (%s) is invalid, skip install.", v.MaskAccount()))
 		return nil, fmt.Errorf("the install account (%s) is invalid, skip install", v.MaskAccount())
@@ -630,7 +630,7 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 	if err != nil {
 		installMgr.WriteLog(err.Error())
 		if errors.Is(err, manager.ErrAccountInvalid) {
-			t.InvalidAccounts[v.Account] = true
+			invalidAccounts[v.Account] = true
 			return nil, err
 		}
 		return nil, fmt.Errorf("%s %s", installMgr.ErrorLog(), err.Error())
@@ -791,10 +791,6 @@ func (t *Task) refreshDeviceApps(device model.Device) error {
 		t.StartInstallApps(apps, false)
 	}(device.UDID, device.Name, appsNeedRefresh)
 	return nil
-}
-
-func (t *Task) resetInvalidAccounts() {
-	t.InvalidAccounts = make(map[string]bool)
 }
 
 func ScheduleRefreshApps() error {

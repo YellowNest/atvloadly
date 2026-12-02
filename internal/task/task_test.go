@@ -336,3 +336,44 @@ func TestInstallKeySeparatesCustomIdentifiers(t *testing.T) {
 		t.Fatalf("the keys differ by more than the custom identifier:\n%+v\n%+v", customKey, plainKey)
 	}
 }
+
+func TestInvalidAccountsAreScopedToQueuedBatch(t *testing.T) {
+	tk := new()
+	const account = "account@example.com"
+	app := func(id uint) model.InstalledApp {
+		v := model.InstalledApp{Account: account}
+		v.ID = id
+		return v
+	}
+
+	if n := tk.StartInstallApps([]model.InstalledApp{app(1), app(2)}, false); n != 2 {
+		t.Fatalf("queued %d apps, want 2", n)
+	}
+	first := <-tk.InstallAppQueue
+	first.invalidAccounts[account] = true
+
+	// Neither an empty request nor a deduplicated request may clear the
+	// invalid account state while the original batch is running.
+	if n := tk.StartInstallApps(nil, false); n != 0 {
+		t.Fatalf("empty request queued %d apps", n)
+	}
+	if n := tk.StartInstallApps([]model.InstalledApp{app(2)}, false); n != 0 {
+		t.Fatalf("duplicate request queued %d apps", n)
+	}
+	if n := tk.StartInstallApps([]model.InstalledApp{app(3)}, false); n != 1 {
+		t.Fatalf("next batch queued %d apps, want 1", n)
+	}
+
+	second, next := <-tk.InstallAppQueue, <-tk.InstallAppQueue
+	if !second.invalidAccounts[account] {
+		t.Fatal("account failure was lost within the current batch")
+	}
+	if next.invalidAccounts[account] {
+		t.Fatal("account failure leaked into a later batch")
+	}
+	next.invalidAccounts[account] = true
+	delete(second.invalidAccounts, account)
+	if !next.invalidAccounts[account] {
+		t.Fatal("batches share the same invalid account map")
+	}
+}
