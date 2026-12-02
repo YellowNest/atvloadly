@@ -560,8 +560,10 @@ func (dm *DeviceManager) loadManualDevicesFromDir(dir string) {
 		}
 		if old, ok := previous.Load(id); ok {
 			o := old.(model.Device)
-			dev.Port = o.Port
-			dev.PortResolvedAt = o.PortResolvedAt
+			if o.IP == dev.IP {
+				dev.Port = o.Port
+				dev.PortResolvedAt = o.PortResolvedAt
+			}
 		}
 		dm.manualDevices.Store(id, dev)
 	}
@@ -666,7 +668,7 @@ func (dm *DeviceManager) PrepareManualDevice(ctx context.Context, dev *model.Dev
 	if dev.UDID != "" {
 		if cached, ok := dm.manualDevices.Load(utils.Md5(dev.UDID)); ok {
 			c := cached.(model.Device)
-			if c.Port != 0 && time.Since(c.PortResolvedAt) < manualPortTTL {
+			if c.IP == dev.IP && c.Port != 0 && time.Since(c.PortResolvedAt) < manualPortTTL {
 				dev.Port = c.Port
 				dev.PortResolvedAt = c.PortResolvedAt
 				return nil
@@ -714,7 +716,9 @@ func (dm *DeviceManager) rememberedManualPort(dev *model.Device) uint16 {
 	}
 	if cached, ok := dm.manualDevices.Load(utils.Md5(dev.UDID)); ok {
 		c := cached.(model.Device)
-		return c.Port
+		if c.IP == dev.IP {
+			return c.Port
+		}
 	}
 	return 0
 }

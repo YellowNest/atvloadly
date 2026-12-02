@@ -484,3 +484,67 @@ func TestStartDeviceManagerLoadsManualDevicesWithZeroconfDisabled(t *testing.T) 
 		t.Fatalf("unexpected manual device: %+v", dev)
 	}
 }
+
+func TestManualReloadInvalidatesPortOnIPChange(t *testing.T) {
+	dm := newDeviceManager()
+	dir := t.TempDir()
+	writeJSON(t, dir, "AAA.json", `{"manual":true,"model":"AppleTV11,1","remotepairing_ip":"192.168.1.10","remotepairing_udid":"AAA"}`)
+	dm.loadManualDevicesFromDir(dir)
+	id := utils.Md5("AAA")
+	previous, _ := dm.manualDevices.Load(id)
+	old := previous.(model.Device)
+	old.Port = 49152
+	old.PortResolvedAt = time.Now()
+	dm.manualDevices.Store(id, old)
+
+	// A reload at the same address keeps a valid cached port.
+	dm.loadManualDevicesFromDir(dir)
+	same, _ := dm.manualDevices.Load(id)
+	if got := same.(model.Device); got.Port != old.Port || !got.PortResolvedAt.Equal(old.PortResolvedAt) {
+		t.Fatalf("same address lost cached port: %+v", got)
+	}
+
+	writeJSON(t, dir, "AAA.json", `{"manual":true,"model":"AppleTV11,1","remotepairing_ip":"192.168.1.20","remotepairing_udid":"AAA"}`)
+	dm.loadManualDevicesFromDir(dir)
+	changed, _ := dm.manualDevices.Load(id)
+	if got := changed.(model.Device); got.IP != "192.168.1.20" || got.Port != 0 || !got.PortResolvedAt.IsZero() {
+		t.Fatalf("old IP port copied to new IP: %+v", got)
+	}
+}
+
+func TestManualCacheRejectsOtherIP(t *testing.T) {
+	dm := newDeviceManager()
+	dm.manualDevices.Store(utils.Md5("AAA"), model.Device{
+		UDID: "AAA", Manual: true, IP: "192.168.1.10",
+		Port: 49152, PortResolvedAt: time.Now(),
+	})
+	dev := model.Device{UDID: "AAA", Manual: true, IP: "192.168.1.20"}
+
+	calls := 0
+	withRememberedPortProbe(t, func(context.Context, string, uint16) (*PairingServiceInfo, error) {
+		t.Fatal("remembered port belongs to another address")
+		return nil, nil
+	})
+	withTunnelProbe(t, func(_ context.Context, ip string, _ DiscoveryProgress) (uint16, *PairingServiceInfo, error) {
+		calls++
+		if ip != dev.IP {
+			t.Fatalf("unexpected probe address: %s", ip)
+		}
+		return 50000, &PairingServiceInfo{Port: 50000, Tunnel: true}, nil
+	})
+	if err := dm.PrepareManualDevice(context.Background(), &dev); err != nil {
+		t.Fatal(err)
+	}
+	if dev.Port != 50000 || calls != 1 {
+		t.Fatalf("cross-address cache hit: port=%d probes=%d", dev.Port, calls)
+	}
+}
+
+func TestRememberedPortRejectsOtherIP(t *testing.T) {
+	dm := newDeviceManager()
+	dm.manualDevices.Store(utils.Md5("AAA"), model.Device{IP: "192.168.1.10", Port: 49152})
+	dev := model.Device{UDID: "AAA", IP: "192.168.1.20"}
+	if got := dm.rememberedManualPort(&dev); got != 0 {
+		t.Fatalf("remembered port from other address: %d", got)
+	}
+}
