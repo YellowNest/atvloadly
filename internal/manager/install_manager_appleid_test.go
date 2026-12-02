@@ -26,7 +26,7 @@ func fakeAppleIDEngine(t *testing.T) string {
 		"  echo 'Installation complete!'\n" +
 		"elif [ \"$1\" = check ]; then\n" +
 		"  printf '%s\\n' \"$@\" > " + record + ".afc\n" +
-		"  if [ \"$ATVLOADLY_TEST_AFC_FAIL\" = 1 ]; then\n" +
+		"  if [ \"$ATVLOADLY_TEST_AFC_FAIL\" = 1 ] || { [ -n \"$ATVLOADLY_TEST_AFC_BAD_IP\" ] && [ \"$4\" = \"$ATVLOADLY_TEST_AFC_BAD_IP\" ]; }; then\n" +
 		"    echo 'Error: network is unreachable (os error 101)' >&2\n" +
 		"    exit 1\n" +
 		"  fi\n" +
@@ -38,6 +38,7 @@ func fakeAppleIDEngine(t *testing.T) string {
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("ATVLOADLY_TEST_AFC_FAIL", "0")
+	t.Setenv("ATVLOADLY_TEST_AFC_BAD_IP", "")
 	return record
 }
 
@@ -198,6 +199,8 @@ func TestStartAppleIDChecksSigningEndpoint(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			record := fakeAppleIDEngine(t)
 			setupAppleIDInstall(t, udid)
+
+			t.Setenv("ATVLOADLY_TEST_AFC_BAD_IP", "192.0.2.99")
 
 			// Discovery may change after the caller selected its endpoint.
 			// Neither AFC nor signing should silently switch to this entry.

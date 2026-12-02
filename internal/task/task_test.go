@@ -3,6 +3,7 @@ package task
 import (
 	"errors"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -375,5 +376,45 @@ func TestInvalidAccountsAreScopedToQueuedBatch(t *testing.T) {
 	delete(second.invalidAccounts, account)
 	if !next.invalidAccounts[account] {
 		t.Fatal("batches share the same invalid account map")
+	}
+}
+
+func TestInvalidAccountsConcurrentQueueRequests(t *testing.T) {
+	tk := new()
+	app := model.InstalledApp{Account: "account@example.com"}
+	app.ID = 1
+	if n := tk.StartInstallApps([]model.InstalledApp{app}, false); n != 1 {
+		t.Fatalf("queued %d apps, want 1", n)
+	}
+	first := <-tk.InstallAppQueue
+
+	// Simulate the install worker recording an account failure while another
+	// request attempts to queue work. The queue owns a different batch map.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			tk.StartInstallApps(nil, false)
+			tk.StartInstallApps([]model.InstalledApp{app}, false)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			first.invalidAccounts[app.Account] = true
+		}
+	}()
+	close(start)
+	wg.Wait()
+
+	if !first.invalidAccounts[app.Account] {
+		t.Fatal("account state was cleared by another queue request")
+	}
+	if len(tk.InstallAppQueue) != 0 {
+		t.Fatal("duplicate app was queued during an active installation")
 	}
 }
