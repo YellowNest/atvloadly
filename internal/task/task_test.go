@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -416,5 +417,53 @@ func TestInvalidAccountsConcurrentQueueRequests(t *testing.T) {
 	}
 	if len(tk.InstallAppQueue) != 0 {
 		t.Fatal("duplicate app was queued during an active installation")
+	}
+}
+
+func TestStressQueueSaturation(t *testing.T) {
+	tk := new()
+	const producers = 32
+	const perProducer = 100
+	var count atomic.Int64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < producers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			for j := 0; j < perProducer; j++ {
+				v := model.InstalledApp{Account: "same@example.com"}
+				v.ID = uint(1 + (i*perProducer+j)%150)
+				n := tk.StartInstallApps([]model.InstalledApp{v, v}, false)
+				count.Add(int64(n))
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	// No worker is started until all producers finish, so the exact capacity
+	// and duplicate rejection are deterministic even under concurrent load.
+	if got := count.Load(); got != int64(cap(tk.InstallAppQueue)) || len(tk.InstallAppQueue) != cap(tk.InstallAppQueue) {
+		t.Fatalf("accepted=%d queued=%d capacity=%d", got, len(tk.InstallAppQueue), cap(tk.InstallAppQueue))
+	}
+	seen := map[uint]bool{}
+	for len(tk.InstallAppQueue) > 0 {
+		item := <-tk.InstallAppQueue
+		if seen[item.App.ID] {
+			t.Fatalf("duplicate app ID %d", item.App.ID)
+		}
+		seen[item.App.ID] = true
+		if item.invalidAccounts == nil {
+			t.Fatal("nil account state")
+		}
+		if item.invalidAccounts[item.App.Account] {
+			t.Fatal("cross-batch contamination")
+		}
+		item.invalidAccounts[item.App.Account] = true
+	}
+	if len(seen) != cap(tk.InstallAppQueue) {
+		t.Fatalf("unique apps=%d, want %d", len(seen), cap(tk.InstallAppQueue))
 	}
 }

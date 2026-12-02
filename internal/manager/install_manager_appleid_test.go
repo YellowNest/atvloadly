@@ -2,11 +2,13 @@ package manager
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bitxeno/atvloadly/internal/app"
 	"github.com/bitxeno/atvloadly/internal/model"
@@ -277,5 +279,49 @@ func TestStartAppleIDDoesNotSignAfterAfcFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(record); !os.IsNotExist(err) {
 		t.Fatalf("signing engine must not run after failed AFC check: %v", err)
+	}
+}
+
+func TestAfcFaultMatrix(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := `#!/bin/sh
+case "$ATVLOADLY_TEST_AFC_MODE" in
+ ok) echo SUCCESS;;
+ unreachable) echo 'Error: network is unreachable (os error 101)' >&2; exit 1;;
+ missing) exit 0;;
+ error) echo 'Error: bad pairing'; exit 0;;
+ exit) exit 2;;
+ blocking) exec sleep 30;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "plumesign"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, remote := range []bool{false, true} {
+		for _, mode := range []string{"ok", "unreachable", "missing", "error", "exit", "blocking"} {
+			t.Run(fmt.Sprintf("remote=%v/%s", remote, mode), func(t *testing.T) {
+				t.Setenv("ATVLOADLY_TEST_AFC_MODE", mode)
+				opts := InstallOptions{UDID: "TV", IP: "192.0.2.10"}
+				if remote {
+					opts.Port = 49152
+				}
+				ctx := context.Background()
+				if mode == "blocking" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+					defer cancel()
+				}
+
+				start := time.Now()
+				err := checkInstallAfcServiceStatus(ctx, opts)
+				if (err == nil) != (mode == "ok") {
+					t.Fatalf("mode %s: unexpected error: %v", mode, err)
+				}
+				if mode == "blocking" && time.Since(start) > 3*time.Second {
+					t.Fatalf("cancellation took too long: %s", time.Since(start))
+				}
+			})
+		}
 	}
 }
