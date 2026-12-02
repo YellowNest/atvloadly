@@ -596,7 +596,7 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 	if _, ok := invalidAccounts[v.Account]; ok {
 		log.Warnf("The install account (%s) is invalid, skip install app: %s.", v.MaskAccount(), v.IpaName)
 		installMgr.WriteLog(fmt.Sprintf("The install account (%s) is invalid, skip install.", v.MaskAccount()))
-		return nil, fmt.Errorf("the install account (%s) is invalid, skip install", v.MaskAccount())
+		return nil, fmt.Errorf("the install account (%s) is invalid, skip install: %w", v.MaskAccount(), manager.ErrAccountInvalid)
 	}
 
 	dev, found := manager.GetDeviceByUDID(v.UDID)
@@ -633,7 +633,7 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 			invalidAccounts[v.Account] = true
 			return nil, err
 		}
-		return nil, fmt.Errorf("%s %s", installMgr.ErrorLog(), err.Error())
+		return nil, queuedInstallError(installMgr.ErrorLog(), err)
 	}
 
 	if installMgr.IsSuccess() {
@@ -645,6 +645,15 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 	} else {
 		return nil, fmt.Errorf("install failed with unknown error. %s", installMgr.ErrorLog())
 	}
+}
+
+// queuedInstallError adds captured diagnostics without destroying the typed
+// error that RefreshedErrorOf uses to persist the installation outcome.
+func queuedInstallError(diagnostics string, err error) error {
+	if diagnostics == "" {
+		return err
+	}
+	return fmt.Errorf("%s %w", diagnostics, err)
 }
 
 // runExternal installs v with its external signing identity. A refresh of an

@@ -9,7 +9,10 @@ import (
 	"time"
 
 	"github.com/bitxeno/atvloadly/internal/ipa"
+	"github.com/bitxeno/atvloadly/internal/manager"
 	"github.com/bitxeno/atvloadly/internal/model"
+	"github.com/bitxeno/atvloadly/internal/service"
+	"github.com/bitxeno/atvloadly/internal/signing"
 	"github.com/robfig/cron/v3"
 )
 
@@ -465,5 +468,44 @@ func TestStressQueueSaturation(t *testing.T) {
 	}
 	if len(seen) != cap(tk.InstallAppQueue) {
 		t.Fatalf("unique apps=%d, want %d", len(seen), cap(tk.InstallAppQueue))
+	}
+}
+
+func TestQueuedInstallErrorPreservesClassification(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want model.RefreshedError
+	}{
+		{name: "account", err: manager.ErrAccountInvalid, want: model.RefreshedErrorInvalidAccount},
+		{name: "certificate", err: manager.ErrCertificateResetRequired, want: model.RefreshedErrorCertificateLimit},
+		{name: "transport", err: signing.Errorf(signing.ClassTransport, signing.CodeDeviceUnreachable, "device unreachable"), want: model.RefreshedErrorTransport},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, diagnostic := range []string{"", "engine output"} {
+				err := queuedInstallError(diagnostic, tt.err)
+				if !errors.Is(err, tt.err) {
+					t.Fatalf("error cause lost: %v", err)
+				}
+				if got := service.RefreshedErrorOf(err); got != tt.want {
+					t.Fatalf("classification = %v, want %v", got, tt.want)
+				}
+			}
+		})
+	}
+}
+
+func TestCachedInvalidAccountKeepsClassification(t *testing.T) {
+	tk := new()
+	mgr := manager.NewInstallManager()
+	defer mgr.Close()
+	const account = "account@example.com"
+	v := model.InstalledApp{Account: account, UDID: "TV"}
+	_, err := tk.runInternal(v, true, mgr, map[string]bool{account: true})
+	if !errors.Is(err, manager.ErrAccountInvalid) {
+		t.Fatalf("cached invalid account lost classification: %v", err)
+	}
+	if got := service.RefreshedErrorOf(err); got != model.RefreshedErrorInvalidAccount {
+		t.Fatalf("cached account classified as %v", got)
 	}
 }
