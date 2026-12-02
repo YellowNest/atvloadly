@@ -350,8 +350,8 @@ func TestProbeRememberedPortHonorsContext(t *testing.T) {
 	if _, err := probeRememberedPort(ctx, "100.65.100.37", 49152); err == nil {
 		t.Fatal("expected error on cancelled context")
 	}
-	if attempts > 1 {
-		t.Fatalf("cancelled context retried: attempts=%d", attempts)
+	if attempts != 0 {
+		t.Fatalf("cancelled context attempted a probe: attempts=%d", attempts)
 	}
 }
 
@@ -630,5 +630,44 @@ func TestLatePortProbeDoesNotReplaceNewPairing(t *testing.T) {
 				t.Fatalf("late probe overwrote new pairing: %+v", got)
 			}
 		})
+	}
+}
+
+func TestCancelledManualCache(t *testing.T) {
+	dm := newDeviceManager()
+	dev := model.Device{UDID: "AAA", Manual: true, IP: "192.0.2.10", Port: 49152, PortResolvedAt: time.Now()}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := dm.PrepareManualDevice(ctx, &dev); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cached port bypassed cancellation: %v", err)
+	}
+}
+
+func TestCancelledManualScan(t *testing.T) {
+	dm := newDeviceManager()
+	dev := model.Device{UDID: "AAA", Manual: true, IP: "192.0.2.10"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	withTunnelProbe(t, func(context.Context, string, DiscoveryProgress) (uint16, *PairingServiceInfo, error) {
+		cancel()
+		return 49152, &PairingServiceInfo{Tunnel: true}, nil
+	})
+	if err := dm.PrepareManualDevice(ctx, &dev); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled scan accepted: %v", err)
+	}
+	if dev.Port != 0 {
+		t.Fatalf("cancelled result published port %d", dev.Port)
+	}
+}
+
+func TestCancelledRememberedPortRejectsSuccess(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	withRememberedPortProbe(t, func(context.Context, string, uint16) (*PairingServiceInfo, error) {
+		cancel()
+		return &PairingServiceInfo{Tunnel: true}, nil
+	})
+	if si, err := probeRememberedPort(ctx, "192.0.2.10", 49152); si != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled handshake accepted: info=%+v err=%v", si, err)
 	}
 }

@@ -158,10 +158,10 @@ func (dm *DeviceManager) probeDevice(ctx context.Context, key string, dev model.
 		return
 	}
 	dm.probeMu.Lock()
-	st, ok := dm.probeStates[key]
-	if !ok {
+	previous := dm.probeStates[key]
+	st := previous
+	if st == nil {
 		st = &deviceProbeState{}
-		dm.probeStates[key] = st
 	}
 	if !st.lastProbe.IsZero() && time.Since(st.lastProbe) < probeMinAge {
 		dm.probeMu.Unlock()
@@ -179,7 +179,18 @@ func (dm *DeviceManager) probeDevice(ctx context.Context, key string, dev model.
 
 	dm.probeMu.Lock()
 	defer dm.probeMu.Unlock()
-	if ctx.Err() != nil || dm.probeStates[key] != st {
+	if dm.probeStates[key] != st {
+		return
+	}
+	if ctx.Err() != nil {
+		// Cancellation is not a completed observation. Restore the previous
+		// state without making an older in-flight attempt current again.
+		if previous == nil {
+			delete(dm.probeStates, key)
+		} else {
+			restored := *previous
+			dm.probeStates[key] = &restored
+		}
 		return
 	}
 	if okDial {

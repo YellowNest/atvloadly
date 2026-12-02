@@ -192,3 +192,31 @@ func TestAlreadyCancelledProbeDoesNotDial(t *testing.T) {
 	})
 	dm.probeDevice(ctx, probeKey(dev), dev)
 }
+
+func TestCancelledProbeRestoresEligibility(t *testing.T) {
+	dm := newDeviceManager()
+	dev := remoteDevice("AAA", "192.0.2.10", 49152)
+	key := probeKey(dev)
+	old := time.Now().Add(-2 * probeMinAge)
+	dm.probeStates[key] = &deviceProbeState{lastProbe: old, failures: 2}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	withProbeDial(t, func(context.Context, string, uint16, time.Duration) bool {
+		cancel()
+		return false
+	})
+	dm.probeDevice(ctx, key, dev)
+	if got := dm.probeStates[key]; !got.lastProbe.Equal(old) || got.failures != 2 {
+		t.Fatalf("cancelled probe changed eligibility: %+v", got)
+	}
+	calls := 0
+	withProbeDial(t, func(context.Context, string, uint16, time.Duration) bool {
+		calls++
+		return true
+	})
+	dm.probeDevice(context.Background(), key, dev)
+	if calls != 1 {
+		t.Fatalf("next live probe skipped: %d calls", calls)
+	}
+}

@@ -620,7 +620,13 @@ func probeRememberedPort(ctx context.Context, ip string, port uint16) (*PairingS
 			case <-time.After(rememberedProbeBackoff):
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		si, err := probeRememberedPortFunc(ctx, ip, port)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if err == nil && si != nil && si.Tunnel {
 			return si, nil
 		}
@@ -654,6 +660,9 @@ func (dm *DeviceManager) PrepareManualDevice(ctx context.Context, dev *model.Dev
 	if dev == nil || !dev.Manual || dev.IP == "" {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dev.Port != 0 && time.Since(dev.PortResolvedAt) < manualPortTTL {
 		return nil
 	}
@@ -665,6 +674,9 @@ func (dm *DeviceManager) PrepareManualDevice(ctx context.Context, dev *model.Dev
 	lock := dm.manualPortLock(key)
 	lock.Lock()
 	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Another caller may have resolved the port while we waited; the cache is
 	// shared, so check it even when this caller's copy is still empty.
@@ -687,7 +699,11 @@ func (dm *DeviceManager) PrepareManualDevice(ctx context.Context, dev *model.Dev
 	// single handshake (retried a few times, cheap and relay-friendly) before
 	// falling back to the expensive full-range scan.
 	if remembered := dm.rememberedManualPort(dev); remembered != 0 {
-		if si, err := probeRememberedPort(ctx, dev.IP, remembered); err == nil && si != nil && si.Tunnel {
+		si, err := probeRememberedPort(ctx, dev.IP, remembered)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err == nil && si != nil && si.Tunnel {
 			dev.Port = remembered
 			dev.PortResolvedAt = time.Now()
 			dm.cacheManualPort(dev)
@@ -696,6 +712,9 @@ func (dm *DeviceManager) PrepareManualDevice(ctx context.Context, dev *model.Dev
 	}
 
 	port, _, err := discoverTunnelPortFunc(ctx, dev.IP, nil)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err != nil {
 		return fmt.Errorf("manual device tunnel port not found for %s: %w", dev.IP, err)
 	}
