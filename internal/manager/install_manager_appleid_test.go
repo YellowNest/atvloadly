@@ -14,7 +14,7 @@ import (
 
 // fakeAppleIDEngine puts a plumesign on PATH that records the arguments of the
 // sign command it is given and reports a successful installation. Every other
-// subcommand (check afc, device-info) succeeds with no output.
+// AFC check records its arguments and can simulate a connection failure.
 func fakeAppleIDEngine(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -25,6 +25,10 @@ func fakeAppleIDEngine(t *testing.T) string {
 		"  echo 'Installation Succeeded'\n" +
 		"elif [ \"$1\" = check ]; then\n" +
 		"  printf '%s\\n' \"$@\" > " + record + ".afc\n" +
+		"  if [ \"$ATVLOADLY_TEST_AFC_FAIL\" = 1 ]; then\n" +
+		"    echo 'Error: network is unreachable (os error 101)' >&2\n" +
+		"    exit 1\n" +
+		"  fi\n" +
 		"  echo 'SUCCESS'\n" +
 		"fi\n" +
 		"exit 0\n"
@@ -32,6 +36,7 @@ func fakeAppleIDEngine(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("ATVLOADLY_TEST_AFC_FAIL", "0")
 	return record
 }
 
@@ -229,12 +234,44 @@ func TestStartAppleIDChecksSigningEndpoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			signArgs := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-			if signArgs[0] != tt.wantSign {
-				t.Fatalf("signing command = %q, want %q", signArgs[0], tt.wantSign)
+			if len(signArgs) == 0 || signArgs[0] != tt.wantSign {
+				t.Fatalf("signing arguments = %q, want command %q", signArgs, tt.wantSign)
+			}
+			if tt.port != 0 {
+				// The engine's endpoint flags must be the same as the AFC check.
+				if !strings.Contains(strings.Join(signArgs, " "), strings.Join(tt.wantCheck[2:], " ")) {
+					t.Fatalf("signing arguments %q do not match AFC endpoint %q", signArgs, tt.wantCheck)
+				}
+			} else if containsArg(signArgs, "--ip") || containsArg(signArgs, "--port") {
+				t.Fatalf("lockdown signing unexpectedly used remote flags: %q", signArgs)
 			}
 			if !containsArg(signArgs, "--refresh") {
 				t.Fatalf("refresh flag is missing: %q", signArgs)
 			}
 		})
+	}
+}
+
+func TestStartAppleIDDoesNotSignAfterAfcFailure(t *testing.T) {
+	const udid = "TEST-FAILED-AFC-UDID"
+	record := fakeAppleIDEngine(t)
+	setupAppleIDInstall(t, udid)
+	t.Setenv("ATVLOADLY_TEST_AFC_FAIL", "1")
+
+	mgr := NewInstallManager()
+	defer mgr.Close()
+	err := mgr.Start(context.Background(), InstallOptions{
+		UDID:        udid,
+		IP:          "192.0.2.10",
+		Port:        49152,
+		Account:     "user@example.com",
+		IpaPath:     "app.ipa",
+		RefreshMode: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "afc service not available: error: network is unreachable (os error 101)") {
+		t.Fatalf("unexpected AFC failure: %v", err)
+	}
+	if _, err := os.Stat(record); !os.IsNotExist(err) {
+		t.Fatalf("signing engine must not run after failed AFC check: %v", err)
 	}
 }
