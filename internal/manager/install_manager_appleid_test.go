@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -323,5 +324,116 @@ esac
 				}
 			})
 		}
+	}
+}
+
+func TestTryStartRetryClassifiesSecondAttempt(t *testing.T) {
+	for _, tt := range []struct {
+		name, marker string
+		want         error
+	}{
+		{name: "account", marker: "Can't log-in", want: ErrAccountInvalid},
+		{name: "certificate", marker: certificateResetRequiredMarker, want: ErrCertificateResetRequired},
+		{name: "success"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const udid = "TEST-RETRY-UDID"
+			setupAppleIDInstall(t, udid)
+			dir := t.TempDir()
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("ATVLOADLY_RETRY_MARKER", tt.marker)
+			t.Setenv("ATVLOADLY_RETRY_RECORD", filepath.Join(dir, "attempt"))
+			script := `#!/bin/sh
+if [ "$1" = check ]; then
+  echo SUCCESS
+  exit 0
+fi
+if [ ! -f "$ATVLOADLY_RETRY_RECORD" ]; then
+  touch "$ATVLOADLY_RETRY_RECORD"
+  echo 'Error: first transport failure'
+  exit 1
+fi
+if [ -n "$ATVLOADLY_RETRY_MARKER" ]; then
+  echo "Error: $ATVLOADLY_RETRY_MARKER"
+  exit 1
+fi
+echo 'Installation Succeeded'
+`
+			if err := os.WriteFile(filepath.Join(dir, "plumesign"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mgr := NewInstallManager()
+			defer mgr.Close()
+			restarts, waits := 0, 0
+			err := mgr.tryStart(context.Background(), InstallOptions{UDID: udid, Account: "user@example.com", IpaPath: "app.ipa"}, func(context.Context) error {
+				restarts++
+				return nil
+			}, func(context.Context, time.Duration) error {
+				waits++
+				return nil
+			})
+			if !errors.Is(err, tt.want) || restarts != 1 || waits != 1 {
+				t.Fatalf("error=%v restarts=%d waits=%d, want error=%v and one retry", err, restarts, waits, tt.want)
+			}
+		})
+	}
+}
+
+func TestTryStartCancellationStopsRecovery(t *testing.T) {
+	for _, stage := range []string{"before", "restart", "wait"} {
+		t.Run(stage, func(t *testing.T) {
+			const udid = "TEST-RETRY-CANCEL-UDID"
+			record := fakeAppleIDEngine(t)
+			setupAppleIDInstall(t, udid)
+			t.Setenv("ATVLOADLY_TEST_AFC_FAIL", "1")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if stage == "before" {
+				cancel()
+			}
+			mgr := NewInstallManager()
+			defer mgr.Close()
+			restarts, waits := 0, 0
+			err := mgr.tryStart(ctx, InstallOptions{UDID: udid, Account: "user@example.com", IpaPath: "app.ipa"}, func(ctx context.Context) error {
+				restarts++
+				if stage == "restart" {
+					cancel()
+				}
+				return ctx.Err()
+			}, func(ctx context.Context, _ time.Duration) error {
+				waits++
+				cancel()
+				return ctx.Err()
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			wantRestart, wantWait := 1, 0
+			if stage == "before" {
+				wantRestart = 0
+				if _, err := os.Stat(record + ".afc"); !os.IsNotExist(err) {
+					t.Fatalf("AFC ran for cancelled request: %v", err)
+				}
+			}
+			if stage == "wait" {
+				wantWait = 1
+			}
+			if restarts != wantRestart || waits != wantWait {
+				t.Fatalf("restarts=%d waits=%d, want %d/%d", restarts, waits, wantRestart, wantWait)
+			}
+		})
+	}
+}
+
+func TestUsbmuxdWaitReadyContextCancellation(t *testing.T) {
+	m := &UsbmuxdManager{isSupport: true}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := m.waitReadyContext(ctx, 30*time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected wait result: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatal("usbmuxd readiness wait ignored cancellation")
 	}
 }

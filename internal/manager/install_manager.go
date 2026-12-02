@@ -97,30 +97,51 @@ func NewInteractiveInstallManager() *InstallManager {
 }
 
 func (t *InstallManager) TryStart(ctx context.Context, opts InstallOptions) error {
-	err := t.Start(ctx, opts)
-	if err != nil {
-		if opts.SigningMode.OrDefault() == model.SigningModeAppleID && t.NeedsCertificateReset() {
-			// A background refresh has no user to ask: report that a
-			// certificate slot is missing and that nothing was revoked.
-			return fmt.Errorf("%s %s %w", t.ErrorLog(), err.Error(), ErrCertificateResetRequired)
-		}
-		if opts.SigningMode.OrDefault() == model.SigningModeAppleID && t.IsAccountInvalid() {
-			return fmt.Errorf("%s %s %w", t.ErrorLog(), err.Error(), ErrAccountInvalid)
-		}
-		if !shouldRetryInstall(opts.SigningMode, err, ctx.Err()) {
-			return err
-		}
+	return t.tryStart(ctx, opts, usbmuxdManager.restartContext, usbmuxdManager.waitReadyContext)
+}
 
-		// AppleTV system has reboot/lockdownd sleep, try restart usbmuxd to fix
-		// LOCKDOWN_E_MUX_ERROR / AFC_E_MUX_ERROR /
-		ipaName := filepath.Base(opts.IpaPath)
-		log.Infof("Try restarting usbmuxd to fix afc connect issue. %s", ipaName)
-		if errmux := usbmuxdManager.Restart(); errmux == nil {
-			// iPhone reconnect may take a while, wait some time
-			usbmuxdManager.TryWaitReady(30 * time.Second)
-			log.Infof("Restart usbmuxd complete, try install ipa again. %s", ipaName)
-			err = t.Start(ctx, opts)
+func (t *InstallManager) tryStart(ctx context.Context, opts InstallOptions, restart func(context.Context) error, waitReady func(context.Context, time.Duration) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := t.classifyInstallAttempt(opts, t.Start(ctx, opts))
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, ErrCertificateResetRequired) || errors.Is(err, ErrAccountInvalid) || !shouldRetryInstall(opts.SigningMode, err, ctx.Err()) {
+		return err
+	}
+
+	ipaName := filepath.Base(opts.IpaPath)
+	log.Infof("Try restarting usbmuxd to fix afc connect issue. %s", ipaName)
+	if restartErr := restart(ctx); restartErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
+		return err
+	}
+	if waitErr := waitReady(ctx, 30*time.Second); waitErr != nil {
+		return waitErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	log.Infof("Restart usbmuxd complete, try install ipa again. %s", ipaName)
+	return t.classifyInstallAttempt(opts, t.Start(ctx, opts))
+}
+
+func (t *InstallManager) classifyInstallAttempt(opts InstallOptions, err error) error {
+	if err == nil || opts.SigningMode.OrDefault() != model.SigningModeAppleID {
+		return err
+	}
+	if t.NeedsCertificateReset() {
+		return fmt.Errorf("%s %s %w", t.ErrorLog(), err.Error(), ErrCertificateResetRequired)
+	}
+	if t.IsAccountInvalid() {
+		return fmt.Errorf("%s %s %w", t.ErrorLog(), err.Error(), ErrAccountInvalid)
 	}
 	return err
 }

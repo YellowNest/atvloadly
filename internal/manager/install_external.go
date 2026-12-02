@@ -247,11 +247,11 @@ func engineErrorSummary(output string, runErr error) string {
 // profile and signing failures would fail again identically, and so would an
 // invalid pairing record, which only a new pairing fixes.
 func shouldRetryInstall(mode model.SigningMode, err error, ctxErr error) bool {
-	if errors.Is(err, errDeviceInstallTimeout) {
+	if ctxErr != nil || err == nil || errors.Is(err, errDeviceInstallTimeout) {
 		return false
 	}
 	if mode.OrDefault() != model.SigningModeExternalCertificate {
 		return true
 	}
-	return ctxErr == nil && signing.ClassOf(err) == signing.ClassTransport && signing.CodeOf(err) != signing.CodePairingRecordInvalid
+	return signing.ClassOf(err) == signing.ClassTransport && signing.CodeOf(err) != signing.CodePairingRecordInvalid
 }

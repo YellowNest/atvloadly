@@ -225,7 +225,9 @@ func TestShouldRetryInstall(t *testing.T) {
 	}{
 		{name: "historical apple id", mode: "", err: errors.New("exit status 1"), want: true},
 		{name: "apple id", mode: model.SigningModeAppleID, err: errors.New("exit status 1"), want: true},
-		{name: "apple id cancelled", mode: model.SigningModeAppleID, err: errors.New("exit status 1"), ctxErr: context.Canceled, want: true},
+		{name: "apple id cancelled", mode: model.SigningModeAppleID, err: errors.New("exit status 1"), ctxErr: context.Canceled, want: false},
+		{name: "apple id deadline exceeded", mode: model.SigningModeAppleID, err: errors.New("exit status 1"), ctxErr: context.DeadlineExceeded, want: false},
+		{name: "successful attempt", mode: model.SigningModeAppleID, want: false},
 		{name: "external transport", mode: model.SigningModeExternalCertificate, err: transport, want: true},
 		{name: "external device unreachable", mode: model.SigningModeExternalCertificate, err: signing.Errorf(signing.ClassTransport, signing.CodeDeviceUnreachable, "afc"), want: true},
 		{name: "external wrapped transport", mode: model.SigningModeExternalCertificate, err: errors.Join(errors.New("attempt"), transport), want: true},
