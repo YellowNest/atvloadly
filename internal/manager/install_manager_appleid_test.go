@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -23,6 +24,7 @@ func fakeAppleIDEngine(t *testing.T) string {
 		"  printf '%s\\n' \"$@\" > " + record + "\n" +
 		"  echo 'Installation Succeeded'\n" +
 		"elif [ \"$1\" = check ]; then\n" +
+		"  printf '%s\\n' \"$@\" > " + record + ".afc\n" +
 		"  echo 'SUCCESS'\n" +
 		"fi\n" +
 		"exit 0\n"
@@ -162,4 +164,77 @@ func containsArg(args []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestStartAppleIDChecksSigningEndpoint(t *testing.T) {
+	const udid = "TEST-ENDPOINT-UDID"
+	for _, tt := range []struct {
+		name      string
+		ip        string
+		port      uint16
+		wantCheck []string
+		wantSign  string
+	}{
+		{
+			name:      "remote refresh",
+			ip:        "192.0.2.10",
+			port:      49152,
+			wantCheck: []string{"check", "afc", "--ip", "192.0.2.10", "--port", "49152", "--udid", udid},
+			wantSign:  "sign-rsd",
+		},
+		{
+			name:      "lockdown refresh",
+			ip:        "192.0.2.10",
+			wantCheck: []string{"check", "afc", "--udid", udid},
+			wantSign:  "sign",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			record := fakeAppleIDEngine(t)
+			setupAppleIDInstall(t, udid)
+
+			// Discovery may change after the caller selected its endpoint.
+			// Neither AFC nor signing should silently switch to this entry.
+			deviceManager.devices.Store(udid, model.Device{
+				UDID:       udid,
+				Name:       "Apple TV",
+				IP:         "192.0.2.99",
+				Port:       50000,
+				Connection: model.DeviceConnectionRemote,
+			})
+
+			mgr := NewInstallManager()
+			defer mgr.Close()
+			if err := mgr.Start(context.Background(), InstallOptions{
+				UDID:        udid,
+				IP:          tt.ip,
+				Port:        tt.port,
+				Account:     "user@example.com",
+				IpaPath:     "app.ipa",
+				RefreshMode: true,
+			}); err != nil {
+				t.Fatalf("refresh failed: %v", err)
+			}
+
+			data, err := os.ReadFile(record + ".afc")
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkArgs := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+			if !reflect.DeepEqual(checkArgs, tt.wantCheck) {
+				t.Fatalf("AFC arguments = %q, want %q", checkArgs, tt.wantCheck)
+			}
+			data, err = os.ReadFile(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signArgs := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+			if signArgs[0] != tt.wantSign {
+				t.Fatalf("signing command = %q, want %q", signArgs[0], tt.wantSign)
+			}
+			if !containsArg(signArgs, "--refresh") {
+				t.Fatalf("refresh flag is missing: %q", signArgs)
+			}
+		})
+	}
 }

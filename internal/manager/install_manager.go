@@ -161,7 +161,7 @@ func (t *InstallManager) startAppleID(ctx context.Context, opts InstallOptions) 
 		}
 	}()
 
-	if err := CheckAfcServiceStatus(opts.UDID); err != nil {
+	if err := checkInstallAfcServiceStatus(ctx, opts); err != nil {
 		return fmt.Errorf("afc service not available: %w", err)
 	}
 
@@ -250,9 +250,16 @@ func (t *InstallManager) runEngine(ctx context.Context, args []string, dir strin
 	return fmt.Errorf("installation timed out: %w", err)
 }
 
+// checkInstallAfcServiceStatus checks the same endpoint the signing engine
+// will use. A second registry lookup can select a different address or port
+// after discovery or a manual device reload.
+func checkInstallAfcServiceStatus(ctx context.Context, opts InstallOptions) error {
+	return checkAfcServiceStatus(ctx, opts.UDID, opts.IP, opts.Port, isRemoteInstall(opts))
+}
+
 func buildInstallArgs(opts InstallOptions, provisionPath string) []string {
 	var args []string
-	if opts.IP != "" && opts.Port != 0 && opts.UDID != "" {
+	if isRemoteInstall(opts) {
 		args = []string{"sign-rsd", "--apple-id", "--register-and-install", "--output-provision", provisionPath, "--ip", opts.IP, "--port", fmt.Sprintf("%d", opts.Port), "--udid", opts.UDID, "-u", opts.Account, "-p", opts.IpaPath}
 	} else {
 		args = []string{"sign", "--apple-id", "--register-and-install", "--output-provision", provisionPath, "--udid", opts.UDID, "-u", opts.Account, "-p", opts.IpaPath}
