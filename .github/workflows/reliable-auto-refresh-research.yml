@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - research/reliable-auto-refresh
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,104 +13,76 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  isolated-regression:
+  candidate:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: c166f79085a27c7f220a7b514e22b99f9b58cdbb
 
       - uses: actions/setup-go@v6
         with:
           go-version: '1.25.x'
 
-      - name: Prepare isolated upstream baseline
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Verify candidate identity
         run: |
-          BASE=450f8bb50159dcafdf4395555cba32f027e69211
-          git fetch --no-tags --depth=1 origin "$BASE"
-          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASE"
+          test "$(git rev-parse HEAD)" = "c166f79085a27c7f220a7b514e22b99f9b58cdbb"
 
-          python3 <<'PY'
-          import os
-          from pathlib import Path
-
-          src = Path("internal/manager")
-          dst = Path(os.environ["RUNNER_TEMP"]) / "baseline/internal/manager"
-
-          s = (src / "install_manager_appleid_test.go").read_text()
-          s = s.split("func TestAfcFaultMatrix", 1)[0]
-          for name in ("errors", "fmt", "time"):
-              s = s.replace(f'\t"{name}"\n', "")
-          (dst / "install_manager_appleid_test.go").write_text(s)
-
-          p = dst / "install_external_test.go"
-          s = (src / p.name).read_text()
-          marker = "func TestStartExternalChecksSigningEndpoint"
-          assert marker not in p.read_text()
-          p.write_text(p.read_text().rstrip() + "\n\n" +
-                       marker + s.split(marker, 1)[1])
-          PY
-
-      - name: Prove upstream connection regression
-        working-directory: ${{ runner.temp }}/baseline
+      - name: Negative tunnel port regression
         run: |
+          git fetch --no-tags --depth=1 origin 450f8bb50159dcafdf4395555cba32f027e69211
+          git worktree add --detach "$RUNNER_TEMP/base" 450f8bb50159dcafdf4395555cba32f027e69211
+          cp internal/manager/install_manager_appleid_test.go \
+             "$RUNNER_TEMP/base/internal/manager/"
+          cd "$RUNNER_TEMP/base"
           set +e
-          go test -count=1 -timeout=5m -v \
-            ./internal/manager \
-            -run '^TestStartAppleIDChecksSigningEndpoint$' \
-            > "$RUNNER_TEMP/baseline.log" 2>&1
+          go test -count=1 -timeout=5m -v ./internal/manager \
+            -run '^TestStartAppleIDChecksSigningEndpoint$/^remote_port_changed$' \
+            > "$RUNNER_TEMP/negative.log" 2>&1
           RC=$?
           set -e
-          cat "$RUNNER_TEMP/baseline.log"
+          cat "$RUNNER_TEMP/negative.log"
           test "$RC" = 1
+          grep -F -- '--- FAIL: TestStartAppleIDChecksSigningEndpoint/remote_port_changed' "$RUNNER_TEMP/negative.log"
+          grep -F 'AFC arguments =' "$RUNNER_TEMP/negative.log"
+          grep -F '"50000"' "$RUNNER_TEMP/negative.log"
+          grep -F '"49152"' "$RUNNER_TEMP/negative.log"
 
-          grep -F -- '--- FAIL: TestStartAppleIDChecksSigningEndpoint/remote_refresh' "$RUNNER_TEMP/baseline.log"
-          grep -F 'refresh failed: afc service not available: error: network is unreachable (os error 101)' "$RUNNER_TEMP/baseline.log"
-
-      - name: Apply only endpoint correction
+      - name: Check formatting
         run: |
-          python3 <<'PY'
-          import os
-          from pathlib import Path
+          test -z "$(gofmt -l \
+            internal/manager/device_manager.go \
+            internal/manager/install_manager.go \
+            internal/manager/install_external.go \
+            internal/manager/install_manager_appleid_test.go \
+            internal/manager/install_external_test.go)"
 
-          src = Path("internal/manager")
-          dst = Path(os.environ["RUNNER_TEMP"]) / "baseline/internal/manager"
-
-          def section(s, start, end):
-              return s[s.index(start):s.index(end)]
-
-          p = dst / "device_manager.go"
-          original = p.read_text()
-          start = "func (dm *DeviceManager) CheckAfcServiceStatus("
-          end = "func (dm *DeviceManager) CheckDevicePaired("
-          fixed = section((src / p.name).read_text(), start, end)
-          p.write_text(original.replace(section(original, start, end), fixed))
-
-          p = dst / "install_manager.go"
-          s = p.read_text()
-          marker = "func buildInstallArgs("
-          helper = section(
-              (src / p.name).read_text(),
-              "// checkInstallAfcServiceStatus",
-              marker,
-          )
-          p.write_text(s.replace(marker, helper + marker, 1))
-
-          for name in ("install_manager.go", "install_external.go"):
-              p = dst / name
-              s = p.read_text()
-              old = "CheckAfcServiceStatus(opts.UDID)"
-              assert s.count(old) == 1
-              p.write_text(s.replace(old, "checkInstallAfcServiceStatus(ctx, opts)"))
-          PY
-
-      - name: Verify isolated correction
-        working-directory: ${{ runner.temp }}/baseline
+      - name: Frontend verification
+        working-directory: web/static
         run: |
-          git diff --stat
+          npm install --no-audit --no-fund
+          npm test
+          npm run build
 
-          go test -race -count=1 -timeout=5m -v \
-            ./internal/manager \
-            -run '^(TestStartAppleIDChecksSigningEndpoint|TestStartAppleIDDoesNotSignAfterAfcFailure|TestStartExternalChecksSigningEndpoint)$'
+      - name: Compile Linux AMD64
+        env:
+          CGO_ENABLED: '0'
+        run: go build ./...
 
-          go test -count=1 -timeout=5m ./internal/manager
+      - name: Compile Linux ARM64
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: arm64
+        run: go build ./...
+
+      - name: Complete main-module tests
+        run: go test -count=1 -timeout=5m ./...
+
+      - name: Manager race detection
+        run: go test -race -count=1 -timeout=5m ./internal/manager
