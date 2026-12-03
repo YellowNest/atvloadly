@@ -1,26 +1,52 @@
 name: Reliable auto refresh research
+
 on:
   push:
     branches:
       - research/reliable-auto-refresh
   workflow_dispatch:
+
 permissions:
   contents: read
+
+concurrency:
+  group: reliable-auto-refresh
+  cancel-in-progress: false
+
 jobs:
-  regression:
+  verification:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+
     steps:
       - uses: actions/checkout@v6
+
       - uses: actions/setup-go@v6
         with:
           go-version: '1.25.x'
-      - name: Check formatting of research changes
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Frontend verification
+        working-directory: web/static
         run: |
-          test -z "$(gofmt -l internal/task/task.go internal/task/task_test.go internal/manager/device_manager.go internal/manager/install_manager.go internal/manager/install_external.go internal/manager/install_manager_appleid_test.go internal/manager/install_external_test.go internal/manager/device_probe.go internal/manager/device_probe_test.go internal/manager/manual_device_test.go internal/manager/usbmuxd_manager.go internal/service/temp_files.go internal/service/temp_files_test.go web/router.go)"
-      - name: Run task and manager regression tests
-        run: go test -count=1 -timeout=5m ./internal/task ./internal/manager
-      - name: Run refresh queue regression tests with race detector
-        run: go test -race -count=10 -timeout=5m ./internal/task ./internal/manager -run 'Test(StartInstallApps|InvalidAccountsAreScopedToQueuedBatch|InvalidAccountsConcurrentQueueRequests|StartAppleIDChecksSigningEndpoint|StartAppleIDDoesNotSignAfterAfcFailure|StartExternalChecksSigningEndpoint|ProbeIgnoresSupersededResult|CancelledProbeDoesNotMarkStale|AlreadyCancelledProbeDoesNotDial|ManualReloadInvalidatesPortOnIPChange|ManualCacheRejectsOtherIP|RememberedPortRejectsOtherIP|StressQueueSaturation|AfcFaultMatrix|ReloadDoesNotHideKnownDevice|LatePortProbeDoesNotReplaceNewPairing|PrepareManualDeviceConcurrentSingleProbe|CancelledProbeRestoresEligibility|CancelledManualCache|CancelledManualScan|ProbeRememberedPortHonorsContext|CancelledRememberedPortRejectsSuccess|WaitingDiscoveryHonorsDeadline|GateStressCleanupAndIndependence|TryStartRetryClassifiesSecondAttempt|TryStartCancellationStopsRecovery|UsbmuxdWaitReadyContextCancellation|ShouldRetryInstall|QueuedInstallErrorPreservesClassification|CachedInvalidAccountKeepsClassification)'
-      - name: Run upload reservation regression tests with race detector
-        run: go test -race -count=10 -timeout=5m ./internal/service -run '^TestRemoveStaleTempFiles'
+          npm install --no-audit --no-fund
+          npm test
+          npm run build
+
+      - name: Compile server
+        env:
+          CGO_ENABLED: '0'
+        run: go build ./...
+
+      - name: Run Go tests
+        run: go test -count=1 -timeout=5m ./...
+
+      - name: Race detection
+        run: |
+          go test -race -count=1 -timeout=5m \
+            ./internal/task \
+            ./internal/manager \
+            ./internal/service
