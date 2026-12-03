@@ -14,9 +14,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verification:
+  isolated-regression:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v6
@@ -25,28 +25,93 @@ jobs:
         with:
           go-version: '1.25.x'
 
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-
-      - name: Frontend verification
-        working-directory: web/static
+      - name: Prepare isolated upstream baseline
         run: |
-          npm install --no-audit --no-fund
-          npm test
-          npm run build
+          BASE=450f8bb50159dcafdf4395555cba32f027e69211
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASE"
 
-      - name: Compile server
-        env:
-          CGO_ENABLED: '0'
-        run: go build ./...
+          python3 <<'PY'
+          import os
+          from pathlib import Path
 
-      - name: Run Go tests
-        run: go test -count=1 -timeout=5m ./...
+          src = Path("internal/manager")
+          dst = Path(os.environ["RUNNER_TEMP"]) / "baseline/internal/manager"
 
-      - name: Race detection
+          s = (src / "install_manager_appleid_test.go").read_text()
+          s = s.split("func TestAfcFaultMatrix", 1)[0]
+          for name in ("errors", "fmt", "time"):
+              s = s.replace(f'\t"{name}"\n', "")
+          (dst / "install_manager_appleid_test.go").write_text(s)
+
+          p = dst / "install_external_test.go"
+          s = (src / p.name).read_text()
+          marker = "func TestStartExternalChecksSigningEndpoint"
+          assert marker not in p.read_text()
+          p.write_text(p.read_text().rstrip() + "\n\n" +
+                       marker + s.split(marker, 1)[1])
+          PY
+
+      - name: Prove upstream connection regression
+        working-directory: ${{ runner.temp }}/baseline
         run: |
-          go test -race -count=1 -timeout=5m \
-            ./internal/task \
+          set +e
+          go test -count=1 -timeout=5m -v \
             ./internal/manager \
-            ./internal/service
+            -run '^TestStartAppleIDChecksSigningEndpoint$' \
+            > "$RUNNER_TEMP/baseline.log" 2>&1
+          RC=$?
+          set -e
+          cat "$RUNNER_TEMP/baseline.log"
+          test "$RC" = 1
+
+          grep -F -- '--- FAIL: TestStartAppleIDChecksSigningEndpoint/remote_refresh' "$RUNNER_TEMP/baseline.log"
+          grep -F 'refresh failed: afc service not available: error: network is unreachable (os error 101)' "$RUNNER_TEMP/baseline.log"
+
+      - name: Apply only endpoint correction
+        run: |
+          python3 <<'PY'
+          import os
+          from pathlib import Path
+
+          src = Path("internal/manager")
+          dst = Path(os.environ["RUNNER_TEMP"]) / "baseline/internal/manager"
+
+          def section(s, start, end):
+              return s[s.index(start):s.index(end)]
+
+          p = dst / "device_manager.go"
+          original = p.read_text()
+          start = "func (dm *DeviceManager) CheckAfcServiceStatus("
+          end = "func (dm *DeviceManager) CheckDevicePaired("
+          fixed = section((src / p.name).read_text(), start, end)
+          p.write_text(original.replace(section(original, start, end), fixed))
+
+          p = dst / "install_manager.go"
+          s = p.read_text()
+          marker = "func buildInstallArgs("
+          helper = section(
+              (src / p.name).read_text(),
+              "// checkInstallAfcServiceStatus",
+              marker,
+          )
+          p.write_text(s.replace(marker, helper + marker, 1))
+
+          for name in ("install_manager.go", "install_external.go"):
+              p = dst / name
+              s = p.read_text()
+              old = "CheckAfcServiceStatus(opts.UDID)"
+              assert s.count(old) == 1
+              p.write_text(s.replace(old, "checkInstallAfcServiceStatus(ctx, opts)"))
+          PY
+
+      - name: Verify isolated correction
+        working-directory: ${{ runner.temp }}/baseline
+        run: |
+          git diff --stat
+
+          go test -race -count=1 -timeout=5m -v \
+            ./internal/manager \
+            -run '^(TestStartAppleIDChecksSigningEndpoint|TestStartAppleIDDoesNotSignAfterAfcFailure|TestStartExternalChecksSigningEndpoint)$'
+
+          go test -count=1 -timeout=5m ./internal/manager
