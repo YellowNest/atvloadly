@@ -613,7 +613,7 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 	if invalidAccounts[v.Account] {
 		log.Warnf("The install account (%s) is invalid, skip install app: %s.", v.MaskAccount(), v.IpaName)
 		installMgr.WriteLog(fmt.Sprintf("The install account (%s) is invalid, skip install.", v.MaskAccount()))
-		return nil, fmt.Errorf("the install account (%s) is invalid, skip install", v.MaskAccount())
+		return nil, fmt.Errorf("the install account (%s) is invalid, skip install: %w", v.MaskAccount(), manager.ErrAccountInvalid)
 	}
 
 	dev, found := manager.GetDeviceByUDID(v.UDID)
