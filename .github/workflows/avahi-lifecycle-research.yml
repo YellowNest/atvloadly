@@ -55,6 +55,18 @@ jobs:
       - name: Full race detection
         run: go test -race -count=1 -timeout=10m ./...
 
+      - name: D-Bus integration stress
+        run: |
+          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test \
+            -count=10000 -timeout=10m \
+            -run '^TestAvahiDBus' ./internal/manager
+
+      - name: D-Bus integration race detection
+        run: |
+          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test \
+            -race -count=1000 -timeout=10m \
+            -run '^TestAvahiDBus' ./internal/manager
+
       - name: Golangci lint
         uses: golangci/golangci-lint-action@v9
         with:
