@@ -24,13 +24,14 @@ import (
 var instance = new()
 
 type Task struct {
+	scheduleMu      sync.Mutex
 	c               *cron.Cron
 	InstallingApps  sync.Map
 	InstallAppQueue chan TaskItem
 	chExitQueue     chan bool
 	queueStartOnce  sync.Once
 	queueStopOnce   sync.Once
-	InvalidAccounts map[string]bool
+
 	// RefreshingDevices prevents concurrent refresh operations for the same device UDID
 	RefreshingDevices sync.Map
 	// ExternalSkipLogged records the external certificate apps whose skipped
@@ -44,10 +45,12 @@ type Task struct {
 }
 
 type TaskItem struct {
-	App     model.InstalledApp
-	Notify  bool
-	BatchID string
-	Key     installOperationKey
+	// Shared by items in one batch; accessed only by the install worker.
+	invalidAccounts map[string]bool
+	App             model.InstalledApp
+	Notify          bool
+	BatchID         string
+	Key             installOperationKey
 	// Reinstall runs the full install flow for an existing app instead of
 	// the refresh flow: the stored IPA is signed and installed from scratch.
 	Reinstall bool
@@ -100,11 +103,13 @@ func new() *Task {
 }
 
 func (t *Task) RunSchedule() error {
-	if t.c != nil {
-		// Updating cron settings must not restart the install worker.
-		// That worker can still be in its initial 30-second usbmuxd wait.
-		<-t.c.Stop().Done()
-		t.c = nil
+	t.scheduleMu.Lock()
+	defer t.scheduleMu.Unlock()
+
+	select {
+	case <-t.chExitQueue:
+		return fmt.Errorf("task has been stopped")
+	default:
 	}
 
 	if _, err := cron.ParseStandard(app.Settings.Task.CrodTime); err != nil {
@@ -114,36 +119,46 @@ func (t *Task) RunSchedule() error {
 
 	// Recover keeps a panicking job (a refresh or an update check) from
 	// taking the whole service down.
-	t.c = cron.New(cron.WithChain(cron.Recover(cron.DefaultLogger)))
+	next := cron.New(cron.WithChain(cron.Recover(cron.DefaultLogger)))
 	if app.Settings.Task.Enabled {
-		if _, err := t.c.AddFunc(app.Settings.Task.CrodTime, t.Run); err != nil {
-			t.c = nil
+		if _, err := next.AddFunc(app.Settings.Task.CrodTime, t.Run); err != nil {
 			return err
 		}
 	}
 	if hours := app.Settings.Update.CheckInterval; hours > 0 {
-		if _, err := t.c.AddFunc(updateCheckSpec(hours), t.CheckUpdates); err != nil {
-			t.c = nil
+		if _, err := next.AddFunc(updateCheckSpec(hours), t.CheckUpdates); err != nil {
 			return err
 		}
-		if _, err := t.c.AddFunc(updateCheckSpec(hours), CheckRelease); err != nil {
-			t.c = nil
+		if _, err := next.AddFunc(updateCheckSpec(hours), CheckRelease); err != nil {
 			return err
 		}
 	}
 	// The install page stages uploads and source downloads that only it
 	// releases; an abandoned page leaves them behind.
-	if _, err := t.c.AddFunc("@hourly", removeStaleTempFiles); err != nil {
-		t.c = nil
+	if _, err := next.AddFunc("@hourly", removeStaleTempFiles); err != nil {
 		return err
 	}
 
-	t.Start()
+	// Keep the current schedule running until its replacement is valid.
+	if t.c != nil {
+		<-t.c.Stop().Done()
+	}
+	t.c = next
+	t.startLocked()
 
 	return nil
 }
 
 func (t *Task) Start() {
+	t.scheduleMu.Lock()
+	defer t.scheduleMu.Unlock()
+	t.startLocked()
+}
+
+func (t *Task) startLocked() {
+	if t.c == nil {
+		return
+	}
 	if app.Settings.Task.Enabled {
 		log.Infof("App refresh scheduled task has started, time: %s", app.Settings.Task.CrodTime)
 	} else {
@@ -168,6 +183,9 @@ func (t *Task) Start() {
 
 // Stop shuts down the Task. RunSchedule only replaces the cron schedule.
 func (t *Task) Stop() {
+	t.scheduleMu.Lock()
+	defer t.scheduleMu.Unlock()
+
 	// Closing is non-blocking even when runQueue is still waiting for
 	// usbmuxd, and the once guard makes repeated Stop calls safe.
 	t.queueStopOnce.Do(func() { close(t.chExitQueue) })
@@ -238,8 +256,6 @@ func (t *Task) StartInstallApps(apps []model.InstalledApp, notify bool) int {
 }
 
 func (t *Task) startInstallApps(apps []model.InstalledApp, notify bool, reinstall bool) int {
-	t.resetInvalidAccounts()
-
 	if len(apps) == 0 {
 		return 0
 	}
@@ -250,9 +266,10 @@ func (t *Task) startInstallApps(apps []model.InstalledApp, notify bool, reinstal
 	t.batchMu.Lock()
 	defer t.batchMu.Unlock()
 
+	invalidAccounts := make(map[string]bool)
 	queued := 0
 	for _, v := range apps {
-		if t.startInstallAppInternal(v, notify, batchID, reinstall) {
+		if t.startInstallAppInternal(v, notify, batchID, reinstall, invalidAccounts) {
 			queued++
 		}
 	}
@@ -278,13 +295,13 @@ func (t *Task) startInstallApps(apps []model.InstalledApp, notify bool, reinstal
 	return queued
 }
 
-func (t *Task) startInstallAppInternal(v model.InstalledApp, notify bool, batchID string, reinstall bool) bool {
+func (t *Task) startInstallAppInternal(v model.InstalledApp, notify bool, batchID string, reinstall bool, invalidAccounts map[string]bool) bool {
 	key := installKey(v)
 	if _, loaded := t.InstallingApps.LoadOrStore(key, v); loaded {
 		return false
 	}
 	select {
-	case t.InstallAppQueue <- TaskItem{App: v, Notify: notify, BatchID: batchID, Key: key, Reinstall: reinstall}:
+	case t.InstallAppQueue <- TaskItem{App: v, Notify: notify, BatchID: batchID, Key: key, Reinstall: reinstall, invalidAccounts: invalidAccounts}:
 		// The queued upload waits in the upload temp directory until its
 		// turn; mark it so the stale-file sweep keeps it until the task
 		// is done.
@@ -395,7 +412,7 @@ func (t *Task) tryInstallApp(item TaskItem) {
 		manager.ReleaseUploadTempFiles(item.App.IpaPath, item.App.Icon, item.App.CustomIconPath, origIpaPath, origIcon, origCustomIcon)
 		installMgr.Close()
 	}()
-	result, err := t.runInternal(v, refresh, installMgr)
+	result, err := t.runInternal(v, refresh, installMgr, item.invalidAccounts)
 
 	success := err == nil
 	if success {
@@ -584,7 +601,7 @@ type installResult struct {
 	SignedBundleIdentifier string
 }
 
-func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manager.InstallManager) (*installResult, error) {
+func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manager.InstallManager, invalidAccounts map[string]bool) (*installResult, error) {
 	if v.IsExternalSigning() {
 		return t.runExternal(v, installMgr)
 	}
@@ -593,7 +610,7 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 		return nil, fmt.Errorf("%s", "account or UDID is empty")
 	}
 
-	if _, ok := t.InvalidAccounts[v.Account]; ok {
+	if invalidAccounts[v.Account] {
 		log.Warnf("The install account (%s) is invalid, skip install app: %s.", v.MaskAccount(), v.IpaName)
 		installMgr.WriteLog(fmt.Sprintf("The install account (%s) is invalid, skip install.", v.MaskAccount()))
 		return nil, fmt.Errorf("the install account (%s) is invalid, skip install", v.MaskAccount())
@@ -630,7 +647,7 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 	if err != nil {
 		installMgr.WriteLog(err.Error())
 		if errors.Is(err, manager.ErrAccountInvalid) {
-			t.InvalidAccounts[v.Account] = true
+			invalidAccounts[v.Account] = true
 			return nil, err
 		}
 		return nil, fmt.Errorf("%s %s", installMgr.ErrorLog(), err.Error())
@@ -791,10 +808,6 @@ func (t *Task) refreshDeviceApps(device model.Device) error {
 		t.StartInstallApps(apps, false)
 	}(device.UDID, device.Name, appsNeedRefresh)
 	return nil
-}
-
-func (t *Task) resetInvalidAccounts() {
-	t.InvalidAccounts = make(map[string]bool)
 }
 
 func ScheduleRefreshApps() error {
