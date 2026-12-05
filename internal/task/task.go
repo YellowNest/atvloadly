@@ -24,13 +24,14 @@ import (
 var instance = new()
 
 type Task struct {
-	c               *cron.Cron
-	InstallingApps  sync.Map
-	InstallAppQueue chan TaskItem
-	chExitQueue     chan bool
-	queueStartOnce  sync.Once
-	queueStopOnce   sync.Once
-	InvalidAccounts map[string]bool
+	c                 *cron.Cron
+	InstallingApps    sync.Map
+	InstallAppQueue   chan TaskItem
+	chExitQueue       chan bool
+	queueStartOnce    sync.Once
+	queueStopOnce     sync.Once
+	invalidAccountsMu sync.RWMutex
+	invalidAccounts   map[string]bool
 	// RefreshingDevices prevents concurrent refresh operations for the same device UDID
 	RefreshingDevices sync.Map
 	// ExternalSkipLogged records the external certificate apps whose skipped
@@ -593,7 +594,7 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 		return nil, fmt.Errorf("%s", "account or UDID is empty")
 	}
 
-	if _, ok := t.InvalidAccounts[v.Account]; ok {
+	if t.isAccountInvalid(v.Account) {
 		log.Warnf("The install account (%s) is invalid, skip install app: %s.", v.MaskAccount(), v.IpaName)
 		installMgr.WriteLog(fmt.Sprintf("The install account (%s) is invalid, skip install.", v.MaskAccount()))
 		return nil, fmt.Errorf("the install account (%s) is invalid, skip install", v.MaskAccount())
@@ -630,7 +631,7 @@ func (t *Task) runInternal(v model.InstalledApp, refresh bool, installMgr *manag
 	if err != nil {
 		installMgr.WriteLog(err.Error())
 		if errors.Is(err, manager.ErrAccountInvalid) {
-			t.InvalidAccounts[v.Account] = true
+			t.markAccountInvalid(v.Account)
 			return nil, err
 		}
 		return nil, fmt.Errorf("%s %s", installMgr.ErrorLog(), err.Error())
@@ -794,7 +795,24 @@ func (t *Task) refreshDeviceApps(device model.Device) error {
 }
 
 func (t *Task) resetInvalidAccounts() {
-	t.InvalidAccounts = make(map[string]bool)
+	t.invalidAccountsMu.Lock()
+	defer t.invalidAccountsMu.Unlock()
+	t.invalidAccounts = make(map[string]bool)
+}
+
+func (t *Task) isAccountInvalid(account string) bool {
+	t.invalidAccountsMu.RLock()
+	defer t.invalidAccountsMu.RUnlock()
+	return t.invalidAccounts[account]
+}
+
+func (t *Task) markAccountInvalid(account string) {
+	t.invalidAccountsMu.Lock()
+	defer t.invalidAccountsMu.Unlock()
+	if t.invalidAccounts == nil {
+		t.invalidAccounts = make(map[string]bool)
+	}
+	t.invalidAccounts[account] = true
 }
 
 func ScheduleRefreshApps() error {

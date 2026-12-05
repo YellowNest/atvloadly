@@ -36,10 +36,44 @@ func TestInvalidAccountsConcurrentAccess(t *testing.T) {
 		}
 
 		for i := 0; i < iterations; i++ {
-			_, _ = task.InvalidAccounts[app.Account]
+			task.markAccountInvalid(app.Account)
+			task.isAccountInvalid(app.Account)
 		}
 	}()
 
 	close(start)
 	wg.Wait()
+}
+
+func TestInvalidAccountsLifecycle(t *testing.T) {
+	task := new()
+
+	const account = "test@example.invalid"
+	const other = "other@example.invalid"
+
+	if task.isAccountInvalid(account) {
+		t.Fatal("new task contains invalid account")
+	}
+
+	task.markAccountInvalid(account)
+
+	if !task.isAccountInvalid(account) {
+		t.Fatal("invalid account was not recorded")
+	}
+
+	if task.isAccountInvalid(other) {
+		t.Fatal("unrelated account marked invalid")
+	}
+
+	task.resetInvalidAccounts()
+
+	if task.isAccountInvalid(account) {
+		t.Fatal("reset did not clear invalid account")
+	}
+
+	task.markAccountInvalid(account)
+
+	if !task.isAccountInvalid(account) {
+		t.Fatal("account cannot be recorded after reset")
+	}
 }
