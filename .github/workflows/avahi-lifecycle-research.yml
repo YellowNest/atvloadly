@@ -19,13 +19,13 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
 
@@ -54,6 +54,12 @@ jobs:
 
       - name: Full race detection
         run: go test -race -count=1 -timeout=10m ./...
+
+      - name: Golangci lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          args: --timeout=5m
 
       - name: Static analysis
         run: go vet ./...
