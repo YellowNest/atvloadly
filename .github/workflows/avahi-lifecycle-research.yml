@@ -1,0 +1,62 @@
+name: Avahi lifecycle research
+
+on:
+  push:
+    branches:
+      - research/avahi-lifecycle
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: avahi-lifecycle-research
+  cancel-in-progress: false
+
+jobs:
+  validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Frontend validation
+        working-directory: web/static
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Download Go dependencies
+        run: go mod download
+
+      - name: Full regression suite
+        run: go test -count=1 -timeout=10m ./...
+
+      - name: Avahi stress tests
+        run: |
+          go test -count=10000 -timeout=10m \
+            -run '^TestAvahiBrowsers' ./internal/manager
+
+      - name: Avahi race detection
+        run: |
+          go test -race -count=100 -timeout=10m \
+            -run 'Avahi' ./internal/manager
+
+      - name: Full race detection
+        run: go test -race -count=1 -timeout=10m ./...
+
+      - name: Static analysis
+        run: go vet ./...
+
+      - name: Production build
+        run: go build ./...
