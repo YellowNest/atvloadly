@@ -72,7 +72,11 @@ func TestAvahiDBusLifecycleProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer daemonConn.Close()
+	defer func() {
+		if err := daemonConn.Close(); err != nil {
+			t.Errorf("close daemonConn: %v", err)
+		}
+	}()
 
 	reply, err := daemonConn.RequestName(
 		"org.freedesktop.Avahi",
@@ -94,7 +98,11 @@ func TestAvahiDBusLifecycleProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	}()
 
 	server, err := avahi.ServerNew(client)
 	if err != nil {
@@ -146,7 +154,11 @@ func TestAvahiDBusConcurrentClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer daemonConn.Close()
+	defer func() {
+		if err := daemonConn.Close(); err != nil {
+			t.Errorf("close daemonConn: %v", err)
+		}
+	}()
 
 	reply, err := daemonConn.RequestName(
 		"org.freedesktop.Avahi",
@@ -167,7 +179,11 @@ func TestAvahiDBusConcurrentClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	}()
 
 	server, err := avahi.ServerNew(client)
 	if err != nil {
