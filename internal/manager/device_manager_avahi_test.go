@@ -4,6 +4,7 @@ package manager
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,10 +26,10 @@ func TestAvahiBrowsersCloseFreesBrowsersOnce(t *testing.T) {
 	// Simulate browsers created by the scan loop and by the per-type
 	// goroutines.
 	freed := make([]string, 0, 2)
-	if !browsers.track(func() { freed = append(freed, "typeBrowser") }) {
+	if !browsers.create(func() func() { return func() { freed = append(freed, "typeBrowser") } }) {
 		t.Fatal("first browser should be tracked")
 	}
-	if !browsers.track(func() { freed = append(freed, "serviceBrowser") }) {
+	if !browsers.create(func() func() { return func() { freed = append(freed, "serviceBrowser") } }) {
 		t.Fatal("second browser should be tracked")
 	}
 
@@ -50,14 +51,12 @@ func TestAvahiBrowsersCloseFreesBrowsersOnce(t *testing.T) {
 }
 
 // TestAvahiBrowsersRejectsBrowserAfterClose covers a browser created by a
-// per-type goroutine after the set was torn down. It must not be freed
-// (Server.Close already freed it), otherwise the free panics with "close of
-// closed channel".
+// per-type goroutine after the set was torn down. No allocation is allowed.
 func TestAvahiBrowsersRejectsBrowserAfterClose(t *testing.T) {
 	browsers := newAvahiBrowsers(nil)
 	browsers.Close()
 
-	if browsers.track(func() { t.Error("must not free a browser after Close") }) {
+	if browsers.create(func() func() { t.Error("must not create a browser after Close"); return nil }) {
 		t.Fatal("browser created after Close should be rejected")
 	}
 }
@@ -124,6 +123,24 @@ func TestAvahiDisconnectWakesIdleBrowser(t *testing.T) {
 			}
 		case <-timeout:
 			t.Fatal("idle browser still waiting after D-Bus disconnect")
+		}
+	}
+}
+
+func TestAvahiBrowsersConcurrentCreateClose(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		b := newAvahiBrowsers(nil)
+		var created, freed int
+		var wg sync.WaitGroup
+		for j := 0; j < 64; j++ {
+			wg.Add(1)
+			go func() { defer wg.Done(); b.create(func() func() { created++; return func() { freed++ } }) }()
+		}
+		b.Close()
+		wg.Wait()
+		b.Close()
+		if created != freed {
+			t.Fatalf("created %d, freed %d", created, freed)
 		}
 	}
 }
