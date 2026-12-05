@@ -1,0 +1,88 @@
+name: Integrated reliability validation
+
+on:
+  push:
+    branches:
+      - research/integrated-reliability-final
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integrated-reliability-final
+  cancel-in-progress: false
+
+jobs:
+  validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Frontend build
+        working-directory: web/static
+        run: |
+          npm ci
+          npm run build
+
+      - name: Full regression
+        run: go test -count=1 -timeout=5m ./...
+
+      - name: Scheduler and account stress
+        run: |
+          go test -count=1000 -timeout=10m \
+            -run '^Test(Scheduler|InvalidAccounts)' \
+            ./internal/task
+
+      - name: Settings stress
+        run: |
+          go test -count=1000 -timeout=5m \
+            -run '^TestRejected(Schedule|Token)Preserves' \
+            ./web
+
+      - name: Avahi stress
+        run: |
+          go test -count=10000 -timeout=10m \
+            -run '^TestAvahiBrowsers' \
+            ./internal/manager
+
+      - name: Scheduler and account race
+        run: |
+          go test -race -count=100 -timeout=10m \
+            -run '^Test(Scheduler|InvalidAccounts)' \
+            ./internal/task
+
+      - name: Settings race
+        run: |
+          go test -race -count=100 -timeout=5m \
+            -run '^TestRejected(Schedule|Token)Preserves' \
+            ./web
+
+      - name: Avahi race
+        run: |
+          go test -race -count=1000 -timeout=10m \
+            -run '^TestAvahiBrowsers' \
+            ./internal/manager
+
+      - name: Full race detection
+        run: go test -race -count=1 -timeout=10m ./...
+
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          args: --timeout=5m
+
+      - name: Static analysis
+        run: go vet ./...
+
+      - name: Production build
+        run: CGO_ENABLED=0 go build -o /tmp/atvloadly main.go
