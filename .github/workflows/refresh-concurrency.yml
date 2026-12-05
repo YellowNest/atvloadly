@@ -1,0 +1,33 @@
+name: Refresh concurrency research
+
+on:
+  push:
+    branches:
+      - research/refresh-concurrency
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-concurrency-research
+  cancel-in-progress: false
+
+jobs:
+  race-reproduction:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+
+      - name: Baseline tests
+        run: go test -tags dev ./internal/task
+
+      - name: Account concurrency reproduction
+        run: |
+          go test -tags dev -race -count=10 \
+            -run '^TestInvalidAccountsConcurrentAccess$' \
+            ./internal/task
