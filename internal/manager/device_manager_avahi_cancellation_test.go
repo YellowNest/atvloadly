@@ -307,3 +307,83 @@ func TestAvahiDBusDaemonRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAvahiDBusDiscoveryRestart(t *testing.T) {
+	if os.Getenv("ATVLOADLY_DBUS_TEST") != "1" {
+		t.Skip("requires an isolated dbus-run-session")
+	}
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
+	const name = "org.freedesktop.Avahi"
+	provider := newAvahiServerProvider()
+	dm := newDeviceManager()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	for generation := 0; generation < 2; generation++ {
+		daemon, err := dbus.ConnectSessionBus()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = daemon.Close() })
+		reply, err := daemon.RequestName(name, dbus.NameFlagDoNotQueue)
+		if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+			t.Fatalf("request Avahi name: %v, %v", reply, err)
+		}
+		created := make(chan string, 3)
+		methods := map[string]any{
+			"GetHostName": func() (string, *dbus.Error) { return "test", nil },
+			"GetHostNameFqdn": func() (string, *dbus.Error) { return "test.local", nil },
+			"GetAlternativeHostName": func(string) (string, *dbus.Error) { return "test2", nil },
+			"GetAPIVersion": func() (uint32, *dbus.Error) { return 512, nil },
+			"ResolveHostName": func(int32, int32, string, int32, uint32) *dbus.Error {
+				return dbus.NewError("org.freedesktop.Avahi.Failure", nil)
+			},
+			"ServiceBrowserNew": func(_ int32, _ int32, serviceType, _ string, _ uint32) (dbus.ObjectPath, *dbus.Error) {
+				paths := map[string]dbus.ObjectPath{
+					mdnsServiceAppleMobdev2:        "/test/apple",
+					mdnsServiceRemotePairing:       "/test/remote",
+					mdnsServiceRemoteManualPairing: "/test/manual",
+				}
+				created <- serviceType
+				return paths[serviceType], nil
+			},
+		}
+		if err := daemon.ExportMethodTable(methods, "/", "org.freedesktop.Avahi.Server"); err != nil {
+			t.Fatal(err)
+		}
+		server, err := provider.get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn := provider.conn
+		t.Cleanup(func() { _ = conn.Close() })
+		done := make(chan error, 1)
+		go func() { done <- dm.runDiscovery(ctx, server) }()
+		seen := make(map[string]bool)
+		deadline := time.After(3 * time.Second)
+		for len(seen) < 3 {
+			select {
+			case serviceType := <-created:
+				seen[serviceType] = true
+			case err := <-done:
+				t.Fatalf("discovery stopped before browser creation: %v", err)
+			case <-deadline:
+				t.Fatalf("generation %d: missing browsers: %v", generation, seen)
+			}
+		}
+		if !seen[mdnsServiceAppleMobdev2] || !seen[mdnsServiceRemotePairing] || !seen[mdnsServiceRemoteManualPairing] {
+			t.Fatalf("unexpected browsers: %v", seen)
+		}
+		if err := daemon.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err != errAvahiBrowserFreed {
+				t.Fatalf("generation %d: unexpected discovery result: %v", generation, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("discovery did not stop after daemon loss")
+		}
+	}
+}
