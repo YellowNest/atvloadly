@@ -63,6 +63,21 @@ func (p *avahiServerProvider) get() (*avahi.Server, error) {
 		return nil, fmt.Errorf("cannot get system bus: %v", err)
 	}
 
+	// Avahi can restart without the system bus disconnecting. Its old
+	// browser paths are then invalid, so retire this connection as well.
+	signals := make(chan *dbus.Signal, 16)
+	conn.Signal(signals)
+	if err := conn.AddMatchSignal(
+		dbus.WithMatchSender("org.freedesktop.DBus"),
+		dbus.WithMatchInterface("org.freedesktop.DBus"),
+		dbus.WithMatchMember("NameOwnerChanged"),
+		dbus.WithMatchArg(0, "org.freedesktop.Avahi"),
+	); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("watch Avahi owner: %w", err)
+	}
+	go watchAvahiOwner(conn, signals)
+
 	server, err := avahi.ServerNew(conn)
 	if err != nil {
 		_ = conn.Close()
@@ -74,6 +89,30 @@ func (p *avahiServerProvider) get() (*avahi.Server, error) {
 	context.AfterFunc(conn.Context(), server.Close)
 	p.server, p.conn = server, conn
 	return server, nil
+}
+
+// watchAvahiOwner retires a connection when the daemon that owned its
+// browsers disappears or is replaced. Acquiring the name initially is safe.
+func watchAvahiOwner(conn *dbus.Conn, signals <-chan *dbus.Signal) {
+	for {
+		select {
+		case <-conn.Context().Done():
+			return
+		case signal, ok := <-signals:
+			if !ok {
+				return
+			}
+			if signal == nil || signal.Name != "org.freedesktop.DBus.NameOwnerChanged" || signal.Sender != "org.freedesktop.DBus" || len(signal.Body) != 3 {
+				continue
+			}
+			name, _ := signal.Body[0].(string)
+			oldOwner, _ := signal.Body[1].(string)
+			if name == "org.freedesktop.Avahi" && oldOwner != "" {
+				_ = conn.Close()
+				return
+			}
+		}
+	}
 }
 
 // avahiAvailable returns the shared Avahi server when an Avahi daemon is

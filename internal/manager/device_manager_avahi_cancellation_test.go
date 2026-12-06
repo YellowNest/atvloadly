@@ -252,3 +252,58 @@ func TestAvahiDBusProviderReconnect(t *testing.T) {
 		t.Fatalf("provider did not reuse the healthy replacement: %v", err)
 	}
 }
+
+func TestAvahiDBusDaemonRestart(t *testing.T) {
+	if os.Getenv("ATVLOADLY_DBUS_TEST") != "1" {
+		t.Skip("requires an isolated dbus-run-session")
+	}
+	address := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
+	if address == "" {
+		t.Fatal("DBUS_SESSION_BUS_ADDRESS is missing")
+	}
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+	daemon, err := dbus.ConnectSessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = daemon.Close() })
+	const name = "org.freedesktop.Avahi"
+	reply, err := daemon.RequestName(name, dbus.NameFlagDoNotQueue)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("request Avahi name: %v, %v", reply, err)
+	}
+
+	provider := newAvahiServerProvider()
+	first, err := provider.get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConn := provider.conn
+	t.Cleanup(func() { _ = oldConn.Close() })
+	if _, err := daemon.ReleaseName(name); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-oldConn.Context().Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("Avahi name loss did not retire the discovery connection")
+	}
+	reply, err = daemon.RequestName(name, dbus.NameFlagDoNotQueue)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("reacquire Avahi name: %v, %v", reply, err)
+	}
+	second, err := provider.get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newConn := provider.conn
+	t.Cleanup(func() { _ = newConn.Close() })
+	if first == second || oldConn == newConn {
+		t.Fatal("provider reused the retired server")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := newConn.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.ListNames", 0).Err; err != nil {
+		t.Fatal(err)
+	}
+}
