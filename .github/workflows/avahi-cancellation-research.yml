@@ -1,0 +1,79 @@
+name: Avahi cancellation research
+
+on:
+  push:
+    branches:
+      - research/avahi-cancellation
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: avahi-cancellation-research
+  cancel-in-progress: false
+
+jobs:
+  validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Frontend validation
+        working-directory: web/static
+        run: |
+          npm ci
+          npm test
+          npm run build
+      - name: Install Go dependencies
+        run: go mod download
+      - name: Formatting
+        run: |
+          test -z "$(gofmt -l internal/manager/device_manager_avahi.go internal/manager/device_manager_avahi_cancellation_test.go)"
+      - name: Reproduce cancellation failure on baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          path=internal/manager/device_manager_avahi.go
+          cp "$path" "$RUNNER_TEMP/avahi-candidate.go"
+          trap 'cp "$RUNNER_TEMP/avahi-candidate.go" "$path"' EXIT
+          git show HEAD^:"$path" > "$path" || {
+            echo "Baseline commit missing"
+            exit 1
+          }
+          if go test -count=1 -timeout=30s -run '^TestAvahiWirelessScanAlreadyCancelled$' ./internal/manager > "$RUNNER_TEMP/avahi-baseline.log" 2>&1; then
+            cat "$RUNNER_TEMP/avahi-baseline.log"
+            echo "Expected the original implementation to fail"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/avahi-baseline.log"
+          grep -F 'cancelled scan: got 0 devices, error' "$RUNNER_TEMP/avahi-baseline.log"
+      - name: Full regression suite
+        run: go test -count=1 -timeout=10m ./...
+      - name: Isolated D-Bus cancellation regression
+        run: |
+          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -count=20 -timeout=5m -run '^TestAvahiDBusWirelessScanCancellation$' ./internal/manager
+      - name: Isolated D-Bus race detection
+        run: |
+          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -race -count=20 -timeout=5m -run '^TestAvahiDBusWirelessScanCancellation$' ./internal/manager
+      - name: Avahi lifecycle stress
+        run: go test -race -count=100 -timeout=5m -run '^TestAvahiBrowsers' ./internal/manager
+      - name: Full race detection
+        run: go test -race -count=1 -timeout=10m ./...
+      - name: Golangci lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          args: --timeout=5m
+      - name: Static analysis
+        run: go vet ./...
+      - name: Production build
+        run: CGO_ENABLED=0 go build ./...

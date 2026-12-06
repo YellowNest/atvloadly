@@ -566,63 +566,71 @@ func (dm *DeviceManager) ScanWirelessDevices(ctx context.Context, timeout time.D
 		timeout = 10 * time.Second
 	}
 
-	server, err := avahiDaemon.get()
-	if err != nil {
-		return nil, err
-	}
-
-	browsers := newAvahiBrowsers(server)
-	defer browsers.Close()
-
-	sb := browsers.newServiceBrowser(avahi.InterfaceUnspec, avahi.ProtoUnspec, mdnsServiceRemotePairing, mdnsServiceDomain)
-	if sb == nil {
-		return nil, fmt.Errorf("service browser new failed")
-	}
-
-	devices := make([]model.Device, 0)
-	deviceMap := make(map[string]bool)
-
+	// A one-shot scan owns its bus connection. Cancelling it must not
+	// disconnect the shared discovery server or leave a pending resolver.
 	scanCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// ResolveService is a synchronous D-Bus call without its own timeout.
-	// Run it in a goroutine so a hanging avahi-daemon can never stall the
-	// scan past scanCtx's deadline (which the gateway would report as 502).
-	resolve := func(svc avahi.Service) (avahi.Service, bool) {
-		type result struct {
-			service avahi.Service
-			err     error
-		}
-		ch := make(chan result, 1)
-		go func() {
-			resolved, err := resolveService(server, svc.Interface, svc.Protocol, svc.Name,
-				svc.Type, svc.Domain)
-			ch <- result{service: resolved, err: err}
-		}()
-		select {
-		case <-scanCtx.Done():
-			return avahi.Service{}, false
-		case r := <-ch:
-			if r.err != nil {
-				return avahi.Service{}, false
-			}
-			return r.service, true
-		}
+	devices := make([]model.Device, 0)
+	if scanCtx.Err() != nil {
+		return devices, nil
 	}
+
+	conn, err := dbus.ConnectSystemBus(dbus.WithContext(scanCtx))
+	if err != nil {
+		if scanCtx.Err() != nil {
+			return devices, nil
+		}
+		return nil, err
+	}
+
+	// Disconnect first: Avahi frees all resources owned by this bus client.
+	// Closing the local server afterwards wakes its signal dispatcher without
+	// waiting for a Free reply from an unresponsive daemon.
+	var server *avahi.Server
+	defer func() {
+		_ = conn.Close()
+		if server != nil {
+			server.Close()
+		}
+	}()
+
+	server, err = avahi.ServerNew(conn)
+	if err != nil {
+		if scanCtx.Err() != nil {
+			return devices, nil
+		}
+		return nil, err
+	}
+	if scanCtx.Err() != nil {
+		return devices, nil
+	}
+
+	sb, err := server.ServiceBrowserNew(avahi.InterfaceUnspec, avahi.ProtoUnspec, mdnsServiceRemotePairing, mdnsServiceDomain, 0)
+	if err != nil {
+		if scanCtx.Err() != nil {
+			return devices, nil
+		}
+		return nil, fmt.Errorf("service browser new failed: %w", err)
+	}
+
+	deviceMap := make(map[string]bool)
 
 	for {
 		select {
 		case <-scanCtx.Done():
 			return devices, nil
+		case <-conn.Context().Done():
+			return devices, nil
 		case service, ok := <-sb.AddChannel:
 			if !ok {
 				return devices, nil
 			}
-			resolved, ok := resolve(service)
-			if !ok {
-				if scanCtx.Err() != nil {
-					return devices, nil
-				}
+			resolved, err := resolveService(server, service.Interface, service.Protocol, service.Name, service.Type, service.Domain)
+			if scanCtx.Err() != nil || conn.Context().Err() != nil {
+				return devices, nil
+			}
+			if err != nil {
 				continue
 			}
 

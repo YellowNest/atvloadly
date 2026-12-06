@@ -1,0 +1,169 @@
+//go:build linux
+
+package manager
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+)
+
+func TestAvahiWirelessScanAlreadyCancelled(t *testing.T) {
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent-atvloadly-test-bus")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	devices, err := newDeviceManager().ScanWirelessDevices(ctx, time.Second)
+	if err != nil || len(devices) != 0 {
+		t.Fatalf("cancelled scan: got %d devices, error %v", len(devices), err)
+	}
+}
+
+// Exercise the real go-avahi and godbus libraries against an isolated session
+// bus. The fake daemon deliberately withholds a reply until the test ends.
+func TestAvahiDBusWirelessScanCancellation(t *testing.T) {
+	if os.Getenv("ATVLOADLY_DBUS_TEST") != "1" {
+		t.Skip("requires an isolated dbus-run-session")
+	}
+	address := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
+	if address == "" {
+		t.Fatal("DBUS_SESSION_BUS_ADDRESS is missing")
+	}
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+
+	for _, stage := range []string{"browser", "resolver"} {
+		t.Run(stage, func(t *testing.T) {
+			daemon, err := dbus.ConnectSessionBus()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = daemon.Close() })
+
+			const name = "org.freedesktop.Avahi"
+			const browserPath dbus.ObjectPath = "/test/browser"
+			reply, err := daemon.RequestName(name, dbus.NameFlagDoNotQueue)
+			if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+				t.Fatalf("request Avahi name: %v, %v", reply, err)
+			}
+			t.Cleanup(func() { _, _ = daemon.ReleaseName(name) })
+
+			provider := newAvahiServerProvider()
+			previous := avahiDaemon
+			avahiDaemon = provider
+			t.Cleanup(func() {
+				if provider.conn != nil {
+					_ = provider.conn.Close()
+				}
+				avahiDaemon = previous
+			})
+			if _, err := provider.get(); err != nil {
+				t.Fatal(err)
+			}
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			sender := make(chan string, 1)
+			methods := map[string]any{
+				"ServiceBrowserNew": func(client dbus.Sender, iface, protocol int32, serviceType, domain string, flags uint32) (dbus.ObjectPath, *dbus.Error) {
+					sender <- string(client)
+					if stage == "browser" {
+						close(entered)
+						<-release
+					} else {
+						body := []any{iface, protocol, "test-device", serviceType, domain, flags}
+						msg := &dbus.Message{
+							Type: dbus.TypeSignal,
+							Headers: map[dbus.HeaderField]dbus.Variant{
+								dbus.FieldPath:        dbus.MakeVariant(browserPath),
+								dbus.FieldInterface:   dbus.MakeVariant("org.freedesktop.Avahi.ServiceBrowser"),
+								dbus.FieldMember:      dbus.MakeVariant("ItemNew"),
+								dbus.FieldDestination: dbus.MakeVariant(string(client)),
+								dbus.FieldSignature:   dbus.MakeVariant(dbus.SignatureOf(body...)),
+							},
+							Body: body,
+						}
+						if err := daemon.Send(msg, nil).Err; err != nil {
+							return "/", dbus.MakeFailedError(err)
+						}
+					}
+					return browserPath, nil
+				},
+				"ResolveService": func(int32, int32, string, string, string, int32, uint32) *dbus.Error {
+					close(entered)
+					<-release
+					return dbus.NewError("org.freedesktop.Avahi.Failure", nil)
+				},
+			}
+			if err := daemon.ExportMethodTable(methods, "/", "org.freedesktop.Avahi.Server"); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			var scanErr error
+			var count int
+			dm := newDeviceManager()
+			go func() {
+				defer close(done)
+				devices, err := dm.ScanWirelessDevices(ctx, 10*time.Second)
+				scanErr, count = err, len(devices)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				close(release)
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Error("scan did not terminate after releasing fake daemon")
+				}
+			})
+
+			select {
+			case <-entered:
+			case <-done:
+				t.Fatalf("scan returned before reaching blocked %s: %v", stage, scanErr)
+			case <-time.After(3 * time.Second):
+				t.Fatalf("scan did not reach blocked %s", stage)
+			}
+			client := <-sender
+			cancel()
+
+			select {
+			case <-done:
+				if scanErr != nil || count != 0 {
+					t.Fatalf("cancelled scan: got %d devices, error %v", count, scanErr)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("scan did not cancel while %s was blocked", stage)
+			}
+
+			// Cancellation must not disconnect the long-lived discovery client.
+			checkCtx, checkCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer checkCancel()
+			if err := provider.conn.BusObject().CallWithContext(checkCtx, "org.freedesktop.DBus.ListNames", 0).Err; err != nil {
+				t.Fatalf("shared discovery connection was lost: %v", err)
+			}
+
+			// The scan client must disappear from the bus, allowing Avahi to
+			// reclaim its resources without a synchronous Free call.
+			for {
+				var owned bool
+				err := daemon.BusObject().CallWithContext(checkCtx, "org.freedesktop.DBus.NameHasOwner", 0, client).Store(&owned)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !owned {
+					break
+				}
+				select {
+				case <-checkCtx.Done():
+					t.Fatal("cancelled scan still owns its D-Bus connection")
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+		})
+	}
+}
