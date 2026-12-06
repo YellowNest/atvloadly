@@ -22,9 +22,19 @@ func TestAvahiWirelessScanAlreadyCancelled(t *testing.T) {
 	}
 }
 
+func TestAvahiServicesScanAlreadyCancelled(t *testing.T) {
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent-atvloadly-test-bus")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := newDeviceManager().ScanServices(ctx, nil); err != nil {
+		t.Fatalf("cancelled service scan: %v", err)
+	}
+}
+
 // Exercise the real go-avahi and godbus libraries against an isolated session
 // bus. The fake daemon deliberately withholds a reply until the test ends.
-func TestAvahiDBusWirelessScanCancellation(t *testing.T) {
+func TestAvahiDBusScanCancellation(t *testing.T) {
 	if os.Getenv("ATVLOADLY_DBUS_TEST") != "1" {
 		t.Skip("requires an isolated dbus-run-session")
 	}
@@ -34,7 +44,7 @@ func TestAvahiDBusWirelessScanCancellation(t *testing.T) {
 	}
 	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
 
-	for _, stage := range []string{"browser", "resolver"} {
+	for _, stage := range []string{"browser", "resolver", "type-browser", "continuous-browser", "continuous-resolver"} {
 		t.Run(stage, func(t *testing.T) {
 			daemon, err := dbus.ConnectSessionBus()
 			if err != nil {
@@ -44,6 +54,8 @@ func TestAvahiDBusWirelessScanCancellation(t *testing.T) {
 
 			const name = "org.freedesktop.Avahi"
 			const browserPath dbus.ObjectPath = "/test/browser"
+			const typePath dbus.ObjectPath = "/test/types"
+			continuous := stage != "browser" && stage != "resolver"
 			reply, err := daemon.RequestName(name, dbus.NameFlagDoNotQueue)
 			if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
 				t.Fatalf("request Avahi name: %v, %v", reply, err)
@@ -67,9 +79,35 @@ func TestAvahiDBusWirelessScanCancellation(t *testing.T) {
 			release := make(chan struct{})
 			sender := make(chan string, 1)
 			methods := map[string]any{
-				"ServiceBrowserNew": func(client dbus.Sender, iface, protocol int32, serviceType, domain string, flags uint32) (dbus.ObjectPath, *dbus.Error) {
+				"ServiceTypeBrowserNew": func(client dbus.Sender, iface, protocol int32, domain string, flags uint32) (dbus.ObjectPath, *dbus.Error) {
 					sender <- string(client)
-					if stage == "browser" {
+					if stage == "type-browser" {
+						close(entered)
+						<-release
+					} else {
+						body := []any{iface, protocol, "_test._tcp", domain, flags}
+						msg := &dbus.Message{
+							Type: dbus.TypeSignal,
+							Headers: map[dbus.HeaderField]dbus.Variant{
+								dbus.FieldPath:        dbus.MakeVariant(typePath),
+								dbus.FieldInterface:   dbus.MakeVariant("org.freedesktop.Avahi.ServiceTypeBrowser"),
+								dbus.FieldMember:      dbus.MakeVariant("ItemNew"),
+								dbus.FieldDestination: dbus.MakeVariant(string(client)),
+								dbus.FieldSignature:   dbus.MakeVariant(dbus.SignatureOf(body...)),
+							},
+							Body: body,
+						}
+						if err := daemon.Send(msg, nil).Err; err != nil {
+							return "/", dbus.MakeFailedError(err)
+						}
+					}
+					return typePath, nil
+				},
+				"ServiceBrowserNew": func(client dbus.Sender, iface, protocol int32, serviceType, domain string, flags uint32) (dbus.ObjectPath, *dbus.Error) {
+					if !continuous {
+						sender <- string(client)
+					}
+					if stage == "browser" || stage == "continuous-browser" {
 						close(entered)
 						<-release
 					} else {
@@ -108,8 +146,14 @@ func TestAvahiDBusWirelessScanCancellation(t *testing.T) {
 			dm := newDeviceManager()
 			go func() {
 				defer close(done)
-				devices, err := dm.ScanWirelessDevices(ctx, 10*time.Second)
-				scanErr, count = err, len(devices)
+				if continuous {
+					scanErr = dm.ScanServices(ctx, func(string, string, string, string, uint16, [][]byte) {
+						t.Error("unexpected service callback")
+					})
+				} else {
+					devices, err := dm.ScanWirelessDevices(ctx, 10*time.Second)
+					scanErr, count = err, len(devices)
+				}
 			}()
 			t.Cleanup(func() {
 				cancel()

@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -45,7 +45,7 @@ jobs:
           path=internal/manager/device_manager_avahi.go
           cp "$path" "$RUNNER_TEMP/avahi-candidate.go"
           trap 'cp "$RUNNER_TEMP/avahi-candidate.go" "$path"' EXIT
-          git show HEAD^:"$path" > "$path" || {
+          git show 3ed4906d6ee7a5cf575c18a496de1207465f9852:"$path" > "$path" || {
             echo "Baseline commit missing"
             exit 1
           }
@@ -60,10 +60,10 @@ jobs:
         run: go test -count=1 -timeout=10m ./...
       - name: Isolated D-Bus cancellation regression
         run: |
-          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -count=20 -timeout=5m -run '^TestAvahiDBusWirelessScanCancellation$' ./internal/manager
+          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -count=20 -timeout=5m -run '^TestAvahiDBusScanCancellation$' ./internal/manager
       - name: Isolated D-Bus race detection
         run: |
-          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -race -count=20 -timeout=5m -run '^TestAvahiDBusWirelessScanCancellation$' ./internal/manager
+          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -race -count=20 -timeout=5m -run '^TestAvahiDBusScanCancellation$' ./internal/manager
       - name: Avahi lifecycle stress
         run: go test -race -count=100 -timeout=5m -run '^TestAvahiBrowsers' ./internal/manager
       - name: Full race detection

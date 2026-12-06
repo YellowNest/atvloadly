@@ -33,8 +33,8 @@ const (
 // provider dropped a dead D-Bus connection.
 var errAvahiBrowserFreed = errors.New("avahi browser freed")
 
-// avahiDaemon shares a private system-bus connection across discovery and scans.
-// Each operation owns its browsers. The provider owns the server's dispatch loop.
+// avahiDaemon owns the private system-bus connection for long-lived discovery.
+// Interactive scans use their own connections.
 var avahiDaemon = newAvahiServerProvider()
 
 type avahiServerProvider struct {
@@ -155,7 +155,7 @@ func (dm *DeviceManager) Start() {
 // cancelled or a browser is freed. It returns why it stopped.
 func (dm *DeviceManager) runDiscovery(ctx context.Context, server *avahi.Server) error {
 	// Free the browsers when discovery stops. The shared server itself
-	// stays open for the next Start() and for concurrent scans.
+	// stays open for the next Start().
 	browsers := newAvahiBrowsers(server)
 	defer browsers.Close()
 
@@ -408,22 +408,6 @@ func (b *avahiBrowsers) create(factory func() func()) bool {
 	return true
 }
 
-func (b *avahiBrowsers) newServiceTypeBrowser(iface, protocol int32, domain string) *avahi.ServiceTypeBrowser {
-	var tb *avahi.ServiceTypeBrowser
-	if !b.create(func() func() {
-		var err error
-		tb, err = b.server.ServiceTypeBrowserNew(iface, protocol, domain, 0)
-		if err != nil {
-			log.Err(err).Msg("ServiceTypeBrowserNew failed")
-			return nil
-		}
-		return func() { b.server.ServiceTypeBrowserFree(tb) }
-	}) {
-		return nil
-	}
-	return tb
-}
-
 func (b *avahiBrowsers) newServiceBrowser(iface, protocol int32, serviceType string, domain string) *avahi.ServiceBrowser {
 	var sb *avahi.ServiceBrowser
 	if !b.create(func() func() {
@@ -457,41 +441,77 @@ func (b *avahiBrowsers) Close() {
 	b.cleanups = nil
 }
 
+// ScanServices owns its D-Bus connection and joins its workers before returning.
+// Callbacks run on the workers and must return promptly.
 func (dm *DeviceManager) ScanServices(ctx context.Context, callback func(serviceType string, name string, host string, address string, port uint16, txt [][]byte)) error {
-	server, err := avahiDaemon.get()
+	if ctx.Err() != nil {
+		return nil
+	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	conn, err := dbus.ConnectSystemBus(dbus.WithContext(scanCtx))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return err
 	}
 
-	// Free every browser when the scan ends. Without it each scan leaves
-	// its browsers registered on the shared server forever.
-	browsers := newAvahiBrowsers(server)
-	defer browsers.Close()
+	var server *avahi.Server
+	var workers sync.WaitGroup
+	defer func() {
+		// Stop workers and interrupt any outstanding D-Bus calls before
+		// closing the server. No worker may allocate a browser after Close.
+		cancel()
+		_ = conn.Close()
+		workers.Wait()
+		if server != nil {
+			server.Close()
+		}
+	}()
 
-	// Use ServiceTypeBrowser to discover all advertised service types (equivalent to `avahi-browse -a`).
-	typeBrowser := browsers.newServiceTypeBrowser(avahi.InterfaceUnspec, avahi.ProtoUnspec, mdnsServiceDomain)
-	if typeBrowser == nil {
-		return fmt.Errorf("service type browser new failed")
+	server, err = avahi.ServerNew(conn)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	typeBrowser, err := server.ServiceTypeBrowserNew(avahi.InterfaceUnspec, avahi.ProtoUnspec, mdnsServiceDomain, 0)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return fmt.Errorf("service type browser new failed: %w", err)
 	}
 
 	discoveredTypes := make(map[string]bool)
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-scanCtx.Done():
+			return nil
+		case <-conn.Context().Done():
 			return nil
 		case entry, ok := <-typeBrowser.AddChannel:
 			if !ok {
 				return nil
 			}
-
 			serviceType := entry.Type
-			if serviceType == "" || discoveredTypes[serviceType] {
+			if serviceType == "" || discoveredTypes[serviceType] || scanCtx.Err() != nil {
 				continue
 			}
-
 			discoveredTypes[serviceType] = true
-			go dm.scanServiceTypeContinuous(ctx, browsers, server, entry.Interface, entry.Protocol, serviceType, entry.Domain, callback)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				dm.scanServiceTypeContinuous(scanCtx, server, entry.Interface, entry.Protocol, serviceType, entry.Domain, callback)
+			}()
 		case _, ok := <-typeBrowser.RemoveChannel:
 			if !ok {
 				return nil
@@ -500,16 +520,19 @@ func (dm *DeviceManager) ScanServices(ctx context.Context, callback func(service
 	}
 }
 
-func (dm *DeviceManager) scanServiceTypeContinuous(ctx context.Context, browsers *avahiBrowsers, server *avahi.Server, iface, protocol int32, serviceType string, domain string, callback func(serviceType string, name string, host string, address string, port uint16, txt [][]byte)) {
-	if serviceType == "" {
+func (dm *DeviceManager) scanServiceTypeContinuous(ctx context.Context, server *avahi.Server, iface, protocol int32, serviceType string, domain string, callback func(serviceType string, name string, host string, address string, port uint16, txt [][]byte)) {
+	if serviceType == "" || ctx.Err() != nil {
 		return
 	}
 	if domain == "" {
 		domain = mdnsServiceDomain
 	}
 
-	sb := browsers.newServiceBrowser(iface, protocol, serviceType, domain)
-	if sb == nil {
+	sb, err := server.ServiceBrowserNew(iface, protocol, serviceType, domain, 0)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Err(err).Msgf("ServiceBrowserNew failed for %s", serviceType)
+		}
 		return
 	}
 
@@ -521,16 +544,11 @@ func (dm *DeviceManager) scanServiceTypeContinuous(ctx context.Context, browsers
 			if !ok {
 				return
 			}
-			resolved, err := resolveService(server, service.Interface, service.Protocol, service.Name,
-				service.Type, service.Domain)
-			if err == nil {
+			resolved, err := resolveService(server, service.Interface, service.Protocol, service.Name, service.Type, service.Domain)
+			if err == nil && ctx.Err() == nil {
 				callback(resolved.Type, resolved.Name, resolved.Host, resolved.Address, resolved.Port, resolved.Txt)
 			}
 		case _, ok := <-sb.RemoveChannel:
-			// Drain removals so the avahi signal dispatch goroutine never
-			// blocks on an unread channel. ItemRemove is sent
-			// unbuffered, so an undrained removal stalls signal delivery
-			// for every browser on the server.
 			if !ok {
 				return
 			}
