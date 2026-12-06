@@ -211,3 +211,44 @@ func TestAvahiDBusScanCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestAvahiDBusProviderReconnect(t *testing.T) {
+	if os.Getenv("ATVLOADLY_DBUS_TEST") != "1" {
+		t.Skip("requires an isolated dbus-run-session")
+	}
+	address := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
+	if address == "" {
+		t.Fatal("DBUS_SESSION_BUS_ADDRESS is missing")
+	}
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+
+	provider := newAvahiServerProvider()
+	first, err := provider.get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldConn := provider.conn
+	t.Cleanup(func() { _ = oldConn.Close() })
+	if err := oldConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := provider.get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newConn := provider.conn
+	t.Cleanup(func() { _ = newConn.Close() })
+	if first == second || oldConn == newConn {
+		t.Fatal("provider reused a disconnected server")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := newConn.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.ListNames", 0).Err; err != nil {
+		t.Fatalf("replacement connection is unusable: %v", err)
+	}
+	third, err := provider.get()
+	if err != nil || third != second {
+		t.Fatalf("provider did not reuse the healthy replacement: %v", err)
+	}
+}

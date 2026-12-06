@@ -60,10 +60,41 @@ jobs:
         run: go test -count=1 -timeout=10m ./...
       - name: Isolated D-Bus cancellation regression
         run: |
-          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -count=20 -timeout=5m -run '^TestAvahiDBusScanCancellation$' ./internal/manager
+          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -count=20 -timeout=5m -run '^TestAvahiDBus(ScanCancellation|ProviderReconnect) ./internal/manager
       - name: Isolated D-Bus race detection
         run: |
           ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -race -count=20 -timeout=5m -run '^TestAvahiDBusScanCancellation$' ./internal/manager
+      - name: Avahi lifecycle stress
+        run: go test -race -count=100 -timeout=5m -run '^TestAvahiBrowsers' ./internal/manager
+      - name: Full race detection
+        run: go test -race -count=1 -timeout=10m ./...
+      - name: Golangci lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          args: --timeout=5m
+      - name: Static analysis
+        run: go vet ./...
+      - name: Production build
+        run: CGO_ENABLED=0 go build ./...
+ ./internal/manager
+      - name: Isolated D-Bus race detection
+        run: |
+          ATVLOADLY_DBUS_TEST=1 dbus-run-session -- go test -race -count=20 -timeout=5m -run '^TestAvahiDBus(ScanCancellation|ProviderReconnect) ./internal/manager
+      - name: Avahi lifecycle stress
+        run: go test -race -count=100 -timeout=5m -run '^TestAvahiBrowsers' ./internal/manager
+      - name: Full race detection
+        run: go test -race -count=1 -timeout=10m ./...
+      - name: Golangci lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+          args: --timeout=5m
+      - name: Static analysis
+        run: go vet ./...
+      - name: Production build
+        run: CGO_ENABLED=0 go build ./...
+ ./internal/manager
       - name: Avahi lifecycle stress
         run: go test -race -count=100 -timeout=5m -run '^TestAvahiBrowsers' ./internal/manager
       - name: Full race detection
