@@ -331,10 +331,10 @@ func TestAvahiDBusDiscoveryRestart(t *testing.T) {
 		}
 		created := make(chan string, 3)
 		methods := map[string]any{
-			"GetHostName": func() (string, *dbus.Error) { return "test", nil },
-			"GetHostNameFqdn": func() (string, *dbus.Error) { return "test.local", nil },
+			"GetHostName":            func() (string, *dbus.Error) { return "test", nil },
+			"GetHostNameFqdn":        func() (string, *dbus.Error) { return "test.local", nil },
 			"GetAlternativeHostName": func(string) (string, *dbus.Error) { return "test2", nil },
-			"GetAPIVersion": func() (uint32, *dbus.Error) { return 512, nil },
+			"GetAPIVersion":          func() (uint32, *dbus.Error) { return 512, nil },
 			"ResolveHostName": func(int32, int32, string, int32, uint32) *dbus.Error {
 				return dbus.NewError("org.freedesktop.Avahi.Failure", nil)
 			},
