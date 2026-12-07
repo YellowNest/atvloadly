@@ -172,7 +172,9 @@ func (t *Task) Start() {
 func (t *Task) Stop() {
 	// Closing is non-blocking even when runQueue is still waiting for
 	// usbmuxd, and the once guard makes repeated Stop calls safe.
+	t.batchMu.Lock()
 	t.queueStopOnce.Do(func() { close(t.chExitQueue) })
+	t.batchMu.Unlock()
 	if t.c != nil {
 		<-t.c.Stop().Done()
 		t.c = nil
@@ -249,6 +251,12 @@ func (t *Task) startInstallApps(apps []model.InstalledApp, notify bool, reinstal
 	batchID := fmt.Sprintf("batch-%d", time.Now().UnixNano())
 	t.batchMu.Lock()
 	defer t.batchMu.Unlock()
+
+	select {
+	case <-t.chExitQueue:
+		return 0
+	default:
+	}
 
 	invalidAccounts := make(map[string]bool)
 	queued := 0
