@@ -773,13 +773,17 @@ func (t *Task) refreshDeviceApps(device model.Device) error {
 		return nil
 	}
 
-	go func(udid, name string, apps []model.InstalledApp) {
+	go func(udid, name string) {
 		// Ensure we clear the refreshing flag when finished
 		defer t.RefreshingDevices.Delete(udid)
 
 		// The iPhone may connect and disconnect instantly (for example, briefly lighting up the screen when receiving a message).
 		// Check to ensure the device can connect truly.
-		time.Sleep(30 * time.Second)
+		select {
+		case <-t.chExitQueue:
+			return
+		case <-time.After(30 * time.Second):
+		}
 		if _, found := manager.GetDeviceByUDID(udid); !found {
 			return
 		}
@@ -788,9 +792,24 @@ func (t *Task) refreshDeviceApps(device model.Device) error {
 			return
 		}
 
+		deviceApps, err := service.GetEnableAppListByUDID(udid)
+		if err != nil {
+			log.Err(err).Msgf("Reload apps for refresh device: %s", udid)
+			return
+		}
+		apps := t.autoRefreshApps(deviceApps)
+		if len(apps) == 0 {
+			return
+		}
+		select {
+		case <-t.chExitQueue:
+			return
+		default:
+		}
+
 		log.Infof("Start refresh apps for device: %s (found %d apps, %d need refresh)...", name, len(deviceApps), len(apps))
 		t.StartInstallApps(apps, false)
-	}(device.UDID, device.Name, appsNeedRefresh)
+	}(device.UDID, device.Name)
 	return nil
 }
 
