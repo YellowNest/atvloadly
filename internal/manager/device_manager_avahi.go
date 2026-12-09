@@ -209,6 +209,9 @@ func (dm *DeviceManager) Start() {
 			discoveryCtx, cancelDiscovery := context.WithCancel(ctx)
 			stopped := dm.runDiscovery(discoveryCtx, server)
 			cancelDiscovery()
+			dm.pairingMu.Lock()
+			clear(dm.pairingCheckedAt)
+			dm.pairingMu.Unlock()
 			stopRetire()
 			// A failed browser setup can leave the bus connected. Rebuild
 			// the connection as well as the browsers on the next attempt.
