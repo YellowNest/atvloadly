@@ -379,7 +379,9 @@ func TestAvahiDBusDiscoveryRestart(t *testing.T) {
 		}
 		select {
 		case err := <-done:
-			if err != errAvahiBrowserFreed {
+			// The daemon can disappear before the final browser reply arrives.
+			// Both allocation failure and a freed browser require a restart.
+			if err != errAvahiBrowserFreed && (err == nil || err.Error() != "remote manual pairing browser unavailable") {
 				t.Fatalf("generation %d: unexpected discovery result: %v", generation, err)
 			}
 		case <-time.After(3 * time.Second):
