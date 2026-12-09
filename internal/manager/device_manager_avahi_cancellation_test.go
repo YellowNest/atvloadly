@@ -516,3 +516,21 @@ func TestCancelledPairingWorkerPreservesActiveCheck(t *testing.T) {
 		t.Fatal("cancelled worker replaced the active pairing check")
 	}
 }
+
+func TestDiscoveryPairingThrottleReset(t *testing.T) {
+	dm := newDeviceManager()
+	const identifier = "test-device"
+	if dm.checkPairingThrottle(identifier) {
+		t.Fatal("first announcement was throttled")
+	}
+	if !dm.checkPairingThrottle(identifier) {
+		t.Fatal("duplicate announcement was not throttled")
+	}
+	dm.resetDiscoveryPairingThrottle()
+	if dm.checkPairingThrottle(identifier) {
+		t.Fatal("new discovery generation inherited stale throttle")
+	}
+	if !dm.checkPairingThrottle(identifier) {
+		t.Fatal("throttling was not restored in the new generation")
+	}
+}
