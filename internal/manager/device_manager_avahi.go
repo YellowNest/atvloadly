@@ -210,9 +210,7 @@ func (dm *DeviceManager) Start() {
 			stopped := dm.runDiscovery(discoveryCtx, server)
 			cancelDiscovery()
 			// Fresh announcements must not inherit the previous generation's throttle.
-			dm.pairingMu.Lock()
-			clear(dm.pairingCheckedAt)
-			dm.pairingMu.Unlock()
+			dm.resetDiscoveryPairingThrottle()
 			stopRetire()
 			// A failed browser setup can leave the bus connected. Rebuild
 			// the connection as well as the browsers on the next attempt.
@@ -815,4 +813,10 @@ func (dm *DeviceManager) parseTextRecordAuthTag(txt [][]byte) string {
 		return id
 	}
 	return ""
+}
+
+func (dm *DeviceManager) resetDiscoveryPairingThrottle() {
+	dm.pairingMu.Lock()
+	defer dm.pairingMu.Unlock()
+	clear(dm.pairingCheckedAt)
 }
