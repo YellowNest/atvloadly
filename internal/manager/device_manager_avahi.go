@@ -135,11 +135,15 @@ func watchAvahiOwner(conn *dbus.Conn, signals <-chan *dbus.Signal) {
 // which case ServerNew still succeeds and the failure only shows up on the
 // first call. GetAPIVersion is a cheap call that fails unless the daemon is
 // present, so it detects both a missing D-Bus socket and a missing daemon.
-var avahiAvailable = func() (*avahi.Server, error) {
+var avahiAvailable = func(ctx context.Context) (*avahi.Server, error) {
 	server, err := avahiDaemon.get()
 	if err != nil {
 		return nil, err
 	}
+	stopRetire := context.AfterFunc(ctx, func() {
+		avahiDaemon.retire(server)
+	})
+	defer stopRetire()
 	if _, err := server.GetAPIVersion(); err != nil {
 		avahiDaemon.retire(server)
 		return nil, fmt.Errorf("avahi daemon not reachable: %w", err)
@@ -166,7 +170,10 @@ func (dm *DeviceManager) Start() {
 	// daemon restart, not a host that never had Avahi.
 	connected := false
 	for {
-		server, err := avahiAvailable()
+		server, err := avahiAvailable(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			if !connected {
 				log.Warnf("Avahi not available, mDNS discovery disabled: %v", err)

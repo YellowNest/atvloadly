@@ -3,6 +3,7 @@
 package manager
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -60,7 +61,7 @@ func TestAvahiBrowsersRejectsBrowserAfterClose(t *testing.T) {
 // "Avahi server unavailable" every few seconds.
 func TestStartSkipsDiscoveryWhenAvahiUnavailable(t *testing.T) {
 	orig := avahiAvailable
-	avahiAvailable = func() (*avahi.Server, error) {
+	avahiAvailable = func(context.Context) (*avahi.Server, error) {
 		return nil, errors.New("cannot get system bus: no such file or directory")
 	}
 	t.Cleanup(func() { avahiAvailable = orig })
