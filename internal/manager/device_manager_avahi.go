@@ -51,14 +51,22 @@ func newAvahiServerProvider() *avahiServerProvider {
 // has died (e.g. the system bus restarted). The returned server is owned by the
 // provider and must not be closed by the caller.
 func (p *avahiServerProvider) get() (*avahi.Server, error) {
+	return p.getContext(context.Background())
+}
+
+func (p *avahiServerProvider) getContext(ctx context.Context) (*avahi.Server, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if p.server != nil && p.conn.Connected() {
 		return p.server, nil
 	}
 
-	conn, err := dbus.ConnectSystemBus()
+	conn, err := dbus.ConnectSystemBus(dbus.WithContext(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("cannot get system bus: %v", err)
 	}
@@ -67,7 +75,7 @@ func (p *avahiServerProvider) get() (*avahi.Server, error) {
 	// browser paths are then invalid, so retire this connection as well.
 	signals := make(chan *dbus.Signal, 16)
 	conn.Signal(signals)
-	if err := conn.AddMatchSignal(
+	if err := conn.AddMatchSignalContext(ctx,
 		dbus.WithMatchSender("org.freedesktop.DBus"),
 		dbus.WithMatchInterface("org.freedesktop.DBus"),
 		dbus.WithMatchMember("NameOwnerChanged"),
@@ -136,16 +144,17 @@ func watchAvahiOwner(conn *dbus.Conn, signals <-chan *dbus.Signal) {
 // first call. GetAPIVersion is a cheap call that fails unless the daemon is
 // present, so it detects both a missing D-Bus socket and a missing daemon.
 var avahiAvailable = func(ctx context.Context) (*avahi.Server, error) {
-	server, err := avahiDaemon.get()
+	provider := avahiDaemon
+	server, err := provider.getContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	stopRetire := context.AfterFunc(ctx, func() {
-		avahiDaemon.retire(server)
+		provider.retire(server)
 	})
 	defer stopRetire()
 	if _, err := server.GetAPIVersion(); err != nil {
-		avahiDaemon.retire(server)
+		provider.retire(server)
 		return nil, fmt.Errorf("avahi daemon not reachable: %w", err)
 	}
 	return server, nil
