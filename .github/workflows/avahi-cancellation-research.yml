@@ -47,8 +47,11 @@ jobs:
           testpath=internal/manager/device_manager_avahi_test.go
           cp "$testpath" "$RUNNER_TEMP/avahi-candidate-test.go"
           handshake=internal/manager/avahi_handshake_probe_test.go
-          trap 'cp "$RUNNER_TEMP/avahi-candidate.go" "$path"; cp "$RUNNER_TEMP/avahi-candidate-test.go" "$testpath"; if [ -f "$RUNNER_TEMP/avahi-handshake.go" ]; then mv "$RUNNER_TEMP/avahi-handshake.go" "$handshake"; fi' EXIT
+          cancellationtest=internal/manager/device_manager_avahi_cancellation_test.go
+          cp "$cancellationtest" "$RUNNER_TEMP/avahi-cancellation-test.go"
+          trap 'cp "$RUNNER_TEMP/avahi-candidate.go" "$path"; cp "$RUNNER_TEMP/avahi-candidate-test.go" "$testpath"; if [ -f "$RUNNER_TEMP/avahi-handshake.go" ]; then mv "$RUNNER_TEMP/avahi-handshake.go" "$handshake"; fi; cp "$RUNNER_TEMP/avahi-cancellation-test.go" "$cancellationtest"' EXIT
           mv "$handshake" "$RUNNER_TEMP/avahi-handshake.go"
+          sed -i '/provider.retire(first)/d' "$cancellationtest"
           sed -i '/"context"/d; s/avahiAvailable = func(context.Context)/avahiAvailable = func()/' "$testpath"
           git show 3ed4906d6ee7a5cf575c18a496de1207465f9852:"$path" > "$path" || {
             echo "Baseline commit missing"
