@@ -404,7 +404,11 @@ func TestAvahiDBusAvailabilityCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer daemon.Close()
+	defer func() {
+		if err := daemon.Close(); err != nil {
+			t.Errorf("close daemon: %v", err)
+		}
+	}()
 
 	reply, err := daemon.RequestName(
 		"org.freedesktop.Avahi",
