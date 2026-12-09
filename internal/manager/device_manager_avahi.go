@@ -209,6 +209,7 @@ func (dm *DeviceManager) Start() {
 			discoveryCtx, cancelDiscovery := context.WithCancel(ctx)
 			stopped := dm.runDiscovery(discoveryCtx, server)
 			cancelDiscovery()
+			// Fresh announcements must not inherit the previous generation's throttle.
 			dm.pairingMu.Lock()
 			clear(dm.pairingCheckedAt)
 			dm.pairingMu.Unlock()
@@ -237,8 +238,8 @@ func (dm *DeviceManager) Start() {
 // runDiscovery consumes the three device browsers until the context is
 // cancelled or a browser is freed. It returns why it stopped.
 func (dm *DeviceManager) runDiscovery(ctx context.Context, server *avahi.Server) error {
-	// Free the browsers when discovery stops. The shared server itself
-	// stays open for the next Start().
+	// Free the browsers when discovery stops. Start retires the connection
+	// before attempting another discovery generation.
 	browsers := newAvahiBrowsers(server)
 	defer browsers.Close()
 
