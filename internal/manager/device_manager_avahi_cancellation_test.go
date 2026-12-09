@@ -247,6 +247,12 @@ func TestAvahiDBusProviderReconnect(t *testing.T) {
 	if err := newConn.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.ListNames", 0).Err; err != nil {
 		t.Fatalf("replacement connection is unusable: %v", err)
 	}
+	// A delayed cancellation from the previous generation must not
+	// disconnect the replacement.
+	provider.retire(first)
+	if !newConn.Connected() {
+		t.Fatal("retiring the old server disconnected its replacement")
+	}
 	third, err := provider.get()
 	if err != nil || third != second {
 		t.Fatalf("provider did not reuse the healthy replacement: %v", err)
