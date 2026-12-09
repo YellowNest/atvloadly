@@ -203,7 +203,12 @@ func (dm *DeviceManager) Start() {
 			stopRetire := context.AfterFunc(ctx, func() {
 				avahiDaemon.retire(server)
 			})
-			stopped := dm.runDiscovery(ctx, server)
+			// Pairing checks belong to this discovery generation, not to
+			// the entire manager lifetime. A disconnected browser must not
+			// leave its asynchronous checks running into the next generation.
+			discoveryCtx, cancelDiscovery := context.WithCancel(ctx)
+			stopped := dm.runDiscovery(discoveryCtx, server)
+			cancelDiscovery()
 			stopRetire()
 			if ctx.Err() != nil {
 				log.Info("Avahi discovery stopped")
