@@ -141,7 +141,8 @@ var avahiAvailable = func() (*avahi.Server, error) {
 		return nil, err
 	}
 	if _, err := server.GetAPIVersion(); err != nil {
-		return nil, fmt.Errorf("avahi daemon not reachable: %v", err)
+		avahiDaemon.retire(server)
+		return nil, fmt.Errorf("avahi daemon not reachable: %w", err)
 	}
 	return server, nil
 }
