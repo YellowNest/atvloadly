@@ -389,3 +389,101 @@ func TestAvahiDBusDiscoveryRestart(t *testing.T) {
 		}
 	}
 }
+
+func TestAvahiDBusAvailabilityCancellation(t *testing.T) {
+	if os.Getenv("ATVLOADLY_DBUS_TEST") != "1" {
+		t.Skip("requires an isolated dbus-run-session")
+	}
+	address := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
+	if address == "" {
+		t.Fatal("DBUS_SESSION_BUS_ADDRESS is missing")
+	}
+	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", address)
+
+	daemon, err := dbus.ConnectSessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer daemon.Close()
+
+	reply, err := daemon.RequestName(
+		"org.freedesktop.Avahi",
+		dbus.NameFlagDoNotQueue,
+	)
+	if err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
+		t.Fatalf("request Avahi name: %v, %v", reply, err)
+	}
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer close(release)
+
+	methods := map[string]any{
+		"GetAPIVersion": func() (uint32, *dbus.Error) {
+			entered <- struct{}{}
+			<-release
+			return 512, nil
+		},
+	}
+	if err := daemon.ExportMethodTable(
+		methods, "/", "org.freedesktop.Avahi.Server",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	provider := newAvahiServerProvider()
+	previous := avahiDaemon
+	avahiDaemon = provider
+
+	dm := newDeviceManager()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dm.Start()
+	}()
+
+	defer func() {
+		dm.Stop()
+		provider.mu.Lock()
+		if provider.conn != nil {
+			_ = provider.conn.Close()
+		}
+		provider.mu.Unlock()
+		select {
+		case <-done:
+			avahiDaemon = previous
+		case <-time.After(3 * time.Second):
+			t.Error("discovery cleanup timed out")
+		}
+	}()
+
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatal("discovery exited before availability probe")
+	case <-time.After(3 * time.Second):
+		t.Fatal("availability probe was not reached")
+	}
+
+	dm.Stop()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("discovery did not stop during blocked availability probe")
+	}
+
+	provider.mu.Lock()
+	conn := provider.conn
+	provider.mu.Unlock()
+
+	if conn == nil {
+		t.Fatal("expected a discovery connection")
+	}
+
+	select {
+	case <-conn.Context().Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled discovery connection remained open")
+	}
+}
