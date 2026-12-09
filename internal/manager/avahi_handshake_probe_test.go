@@ -5,6 +5,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"path/filepath"
 	"testing"
@@ -35,6 +36,18 @@ func TestAvahiHandshakeCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
+	// Wait for the initial authentication byte before cancelling.
+	// Accept alone does not establish that authentication has started.
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var initial [1]byte
+	if _, err := io.ReadFull(conn, initial[:]); err != nil {
+		t.Fatalf("authentication did not start: %v", err)
+	}
+	if initial[0] != 0 {
+		t.Fatalf("unexpected initial D-Bus authentication byte: %x", initial[0])
+	}
 	cancel()
 	select {
 	case err := <-done:
