@@ -497,3 +497,22 @@ func TestAvahiDBusAvailabilityCancellation(t *testing.T) {
 		t.Fatal("cancelled discovery connection remained open")
 	}
 }
+
+func TestCancelledPairingWorkerPreservesActiveCheck(t *testing.T) {
+	dm := newDeviceManager()
+	activeCtx, activeCancel := context.WithCancel(context.Background())
+	defer activeCancel()
+	active := &pairingCheck{cancel: activeCancel}
+	dm.pairingCancel["device"] = active
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dm.checkRemotePairingAsync(ctx, "device", "", "", "", "", 0)
+
+	if activeCtx.Err() != nil {
+		t.Fatal("cancelled worker interrupted the active pairing check")
+	}
+	if dm.pairingCancel["device"] != active {
+		t.Fatal("cancelled worker replaced the active pairing check")
+	}
+}
