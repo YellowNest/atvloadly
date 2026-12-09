@@ -170,3 +170,43 @@ func TestAvahiBrowsersFailedCreation(t *testing.T) {
 		t.Fatalf("expected one cleanup, got %d", freed)
 	}
 }
+
+// TestAvahiProviderReconnectAfterDisconnect verifies that the provider
+// replaces a dead connection and can allocate a browser on the replacement.
+func TestAvahiProviderReconnectAfterDisconnect(t *testing.T) {
+	provider := newAvahiServerProvider()
+	first, err := provider.get()
+	if err != nil {
+		t.Skipf("requires a system D-Bus: %v", err)
+	}
+	oldConn := provider.conn
+	t.Cleanup(func() {
+		if provider.conn != nil {
+			_ = provider.conn.Close()
+		}
+		_ = oldConn.Close()
+	})
+	if _, err := first.GetAPIVersion(); err != nil {
+		t.Skipf("requires avahi-daemon: %v", err)
+	}
+	if err := oldConn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := provider.get()
+	if err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	if second == first || provider.conn == oldConn {
+		t.Fatal("provider reused a disconnected server or connection")
+	}
+	if _, err := second.GetAPIVersion(); err != nil {
+		t.Fatalf("replacement daemon probe: %v", err)
+	}
+	browser, err := second.ServiceBrowserNew(avahi.InterfaceUnspec, avahi.ProtoUnspec, "_atvloadly-test._tcp", "local", 0)
+	if err != nil {
+		t.Fatalf("replacement browser: %v", err)
+	}
+	if browser == nil {
+		t.Fatal("replacement browser is nil")
+	}
+}
