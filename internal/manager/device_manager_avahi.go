@@ -210,6 +210,9 @@ func (dm *DeviceManager) Start() {
 			stopped := dm.runDiscovery(discoveryCtx, server)
 			cancelDiscovery()
 			stopRetire()
+			// A failed browser setup can leave the bus connected. Rebuild
+			// the connection as well as the browsers on the next attempt.
+			avahiDaemon.retire(server)
 			if ctx.Err() != nil {
 				log.Info("Avahi discovery stopped")
 				return
