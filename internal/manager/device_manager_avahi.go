@@ -91,6 +91,16 @@ func (p *avahiServerProvider) get() (*avahi.Server, error) {
 	return server, nil
 }
 
+// retire interrupts outstanding calls on the connection belonging to server.
+// A delayed cancellation must not close a replacement connection.
+func (p *avahiServerProvider) retire(server *avahi.Server) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.server == server && p.conn != nil {
+		_ = p.conn.Close()
+	}
+}
+
 // watchAvahiOwner retires a connection when the daemon that owned its
 // browsers disappears or is replaced. Acquiring the name initially is safe.
 func watchAvahiOwner(conn *dbus.Conn, signals <-chan *dbus.Signal) {
@@ -171,7 +181,13 @@ func (dm *DeviceManager) Start() {
 			// A browser freed because the provider dropped a dead connection
 			// ends runDiscovery. Reconnect and restart discovery instead of
 			// leaving the daemon permanently without device discovery.
+			// Closing the discovery connection interrupts synchronous D-Bus
+			// calls, including browser cleanup, when Stop cancels ctx.
+			stopRetire := context.AfterFunc(ctx, func() {
+				avahiDaemon.retire(server)
+			})
 			stopped := dm.runDiscovery(ctx, server)
+			stopRetire()
 			if ctx.Err() != nil {
 				log.Info("Avahi discovery stopped")
 				return
